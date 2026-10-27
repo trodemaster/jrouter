@@ -69,7 +69,7 @@ func main() {
 	if *verbose {
 		logLevel = slog.LevelDebug
 	}
-	logger := slog.New(tint.NewHandler(os.Stderr, &tint.Options{
+	logger := slog.New(tint.NewTextHandler(os.Stderr, &tint.Options{
 		NoColor: *noColour,
 		Level:   logLevel,
 	}))
