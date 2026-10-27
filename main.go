@@ -147,7 +147,8 @@ func main() {
 		os.Exit(1)
 	}
 	// Each port is created with its own pcap handle.
-	createEtherTalkPorts(logger, rooter)
+	cleanup := createEtherTalkPorts(logger, rooter)
+	defer cleanup()
 
 	// -------------------------------- Peers ---------------------------------
 	// Fetch the peer list from the URL (if configured), then resolve them all
@@ -212,7 +213,8 @@ func defaultDomainIdentifier(logger *slog.Logger) aurp.IPDomainIdentifier {
 	return nil
 }
 
-func createEtherTalkPorts(logger *slog.Logger, rooter *router.Router) {
+func createEtherTalkPorts(logger *slog.Logger, rooter *router.Router) (cleanup func()) {
+	var handles []*pcap.Handle
 	for _, etcfg := range rooter.Config.EtherTalk {
 		// First check the interface
 		iface, err := net.InterfaceByName(etcfg.Device)
@@ -243,7 +245,7 @@ func createEtherTalkPorts(logger *slog.Logger, rooter *router.Router) {
 			logger.Error("Couldn't set BPF filter on packet capture", "error", err)
 			os.Exit(1)
 		}
-		defer handle.Close()
+		handles = append(handles, handle)
 
 		zones := router.MakeSet(etcfg.DefaultZoneName)
 		zones.Insert(etcfg.ExtraZones...)
@@ -257,6 +259,11 @@ func createEtherTalkPorts(logger *slog.Logger, rooter *router.Router) {
 			zones,
 			handle,
 		)
+	}
+	return func() {
+		for _, h := range handles {
+			h.Close()
+		}
 	}
 }
 
