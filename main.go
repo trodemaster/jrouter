@@ -215,6 +215,11 @@ func defaultDomainIdentifier(logger *slog.Logger) aurp.IPDomainIdentifier {
 
 func createEtherTalkPorts(logger *slog.Logger, rooter *router.Router) (cleanup func()) {
 	var handles []*pcap.Handle
+	cleanup = func() {
+		for _, h := range handles {
+			h.Close()
+		}
+	}
 	for _, etcfg := range rooter.Config.EtherTalk {
 		// First check the interface
 		iface, err := net.InterfaceByName(etcfg.Device)
@@ -239,13 +244,12 @@ func createEtherTalkPorts(logger *slog.Logger, rooter *router.Router) (cleanup f
 			logger.Error("Couldn't open device for packet capture", "device", etcfg.Device, "error", err)
 			os.Exit(1)
 		}
+		handles = append(handles, handle)
 		bpfFilter := fmt.Sprintf("(atalk or aarp) and (ether multicast or ether dst %s)", myHWAddr)
 		if err := handle.SetBPFFilter(bpfFilter); err != nil {
-			handle.Close()
 			logger.Error("Couldn't set BPF filter on packet capture", "error", err)
 			os.Exit(1)
 		}
-		handles = append(handles, handle)
 
 		zones := router.MakeSet(etcfg.DefaultZoneName)
 		zones.Insert(etcfg.ExtraZones...)
@@ -260,11 +264,7 @@ func createEtherTalkPorts(logger *slog.Logger, rooter *router.Router) (cleanup f
 			handle,
 		)
 	}
-	return func() {
-		for _, h := range handles {
-			h.Close()
-		}
-	}
+	return cleanup
 }
 
 func fetchPeerListURL(logger *slog.Logger, rooter *router.Router) {
