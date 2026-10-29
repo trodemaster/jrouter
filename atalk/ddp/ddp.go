@@ -83,16 +83,18 @@ type ExtHeaderPart struct {
 
 // ExtPacket represents contents of an extended DDP packet.
 type ExtPacket struct {
-	// HopCount  escribes the number of router hops the packet has traversed so
+	// HopCount describes the number of router hops the packet has traversed so
 	// far. In the wire format it is a four-bit value in the middle of the first
 	// byte.
 	HopCount uint8 // max 15
 
-	// DataLen describe the length of the data payload in bytes. In the wire
+	// DataLen describe the length of the datagram in bytes, starting with the
+	// first byte of the header. In the wire
 	// format, it is the 10 bits following HopCount.
-	// Its existing value is ignored by Marshal, which always writes len(Data),
-	// but the field is set by both Marshal and Unmarshal.
-	// It has a maximum value of 586.
+	// Its existing value is ignored by Marshal, which always writes
+	// (headerSize + len(Data)), but the field is set by both Marshal and
+	// Unmarshal.
+	// It has a maximum value of 599 (13 header bytes + 586 payload bytes).
 	DataLen uint16
 
 	// Checksum is an optional checksum of all bytes in the packet following it.
@@ -134,12 +136,13 @@ func (p *ExtPacket) Marshal() ([]byte, error) {
 		return nil, fmt.Errorf("marshal: %w [%d > %d]", ErrHopCountTooHigh, p.HopCount, 0xF)
 	}
 
+	dataLen := ExtHeaderSize + len(p.Data)
+	p.DataLen = uint16(dataLen)
+
 	var b bytes.Buffer
-	b.Grow(ExtHeaderSize + len(p.Data))
+	b.Grow(dataLen)
 
-	p.DataLen = uint16(len(p.Data))
-
-	// First write the hopcount, data length, and a zero checksum.
+	// First write the hopcount, the data length, and a zero checksum.
 	x := uint16(p.HopCount)<<10 + p.DataLen
 	binary.Write(&b, binary.BigEndian, [2]uint16{x, 0})
 
@@ -177,7 +180,7 @@ func Unmarshal(raw []byte, validateChecksum bool) (*ExtPacket, error) {
 
 	p := new(ExtPacket)
 
-	// First read the hopcount and data length.
+	// First read the hopcount and datagram length.
 	p.HopCount = (raw[0] & 0x3C) >> 2
 	p.DataLen = binary.BigEndian.Uint16(raw) & 0x03FF
 	raw = raw[2:]
@@ -190,12 +193,13 @@ func Unmarshal(raw []byte, validateChecksum bool) (*ExtPacket, error) {
 	p.Data = raw[ExtHeaderPartSize:]
 
 	// Enough data?
-	if got, want := len(p.Data), int(p.DataLen); got < want {
-		return p, fmt.Errorf("unmarshal: %w [len(data) = %d < header value %d]", ErrNotEnoughData, got, want)
+	payloadLen := p.DataLen - ExtHeaderSize
+	if got, want := len(p.Data), int(payloadLen); got < want {
+		return p, fmt.Errorf("unmarshal: %w [len(data) = %d < %d]", ErrNotEnoughData, got, want)
 	}
 	// Raw data on the wire might be padded up to a minimum frame size, so trim
 	// it back down.
-	p.Data = p.Data[:p.DataLen]
+	p.Data = p.Data[:payloadLen]
 	if !validateChecksum || p.Checksum == 0 {
 		return p, nil
 	}
