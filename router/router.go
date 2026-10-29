@@ -21,9 +21,8 @@ import (
 	"fmt"
 	"log/slog"
 
+	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/aurp"
-
-	"github.com/sfiera/multitalk/pkg/ddp"
 )
 
 // Router implements the core routing logic.
@@ -43,27 +42,23 @@ type Router struct {
 
 // Forward increments the hop count, then outputs the packet in the direction
 // of the destination.
-func (rtr *Router) Forward(ctx context.Context, ddpkt *ddp.ExtPacket) error {
+func (rtr *Router) Forward(ctx context.Context, ddpOut *ddp.ExtPacket) error {
 	// Check and adjust the Hop Count
-	// Note the ddp package doesn't make this simple
-	hopCount := (ddpkt.Size & 0x3C00) >> 10
-	if hopCount >= maxRouteDistance {
-		return fmt.Errorf("hop count exceeded limit (%d >= %d)", hopCount, maxRouteDistance)
+	if ddpOut.HopCount >= maxRouteDistance {
+		return fmt.Errorf("hop count exceeded limit (%d >= %d)", ddpOut.HopCount, maxRouteDistance)
 	}
-	hopCount++
-	ddpkt.Size &^= 0x3C00
-	ddpkt.Size |= hopCount << 10
+	ddpOut.HopCount++
 
-	return rtr.Output(ctx, ddpkt)
+	return rtr.Output(ctx, ddpOut)
 }
 
 // Output outputs the packet in the direction of the destination.
 // (It does not check or adjust the hop count.)
-func (rtr *Router) Output(ctx context.Context, ddpkt *ddp.ExtPacket) error {
-	route := rtr.RouteTable.Lookup(ddpkt.DstNet)
+func (rtr *Router) Output(ctx context.Context, ddpOut *ddp.ExtPacket) error {
+	route := rtr.RouteTable.Lookup(ddpOut.DstNet)
 	if route.Zero() {
-		return fmt.Errorf("no route for packet (dstnet %d); dropping packet", ddpkt.DstNet)
+		return fmt.Errorf("no route for packet (dstnet %d); dropping packet", ddpOut.DstNet)
 	}
 
-	return route.Target.Forward(ctx, ddpkt)
+	return route.Target.Forward(ctx, ddpOut)
 }

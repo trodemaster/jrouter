@@ -21,7 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"github.com/sfiera/multitalk/pkg/ddp"
+	"drjosh.dev/jrouter/atalk/ddp"
 )
 
 // ResponsePacket represents an RTMP Response packet.

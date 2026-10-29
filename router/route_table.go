@@ -26,8 +26,8 @@ import (
 	"sync"
 	"time"
 
+	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/status"
-	"github.com/sfiera/multitalk/pkg/ddp"
 )
 
 const routingTableTemplate = `

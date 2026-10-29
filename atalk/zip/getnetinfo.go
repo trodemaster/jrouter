@@ -20,7 +20,7 @@ import (
 	"bytes"
 	"fmt"
 
-	"github.com/sfiera/multitalk/pkg/ddp"
+	"drjosh.dev/jrouter/atalk/ddp"
 	"github.com/sfiera/multitalk/pkg/ethernet"
 )
 

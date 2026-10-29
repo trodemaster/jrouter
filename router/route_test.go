@@ -23,9 +23,9 @@ import (
 	"testing"
 	"time"
 
+	"drjosh.dev/jrouter/atalk/ddp"
 	gocmp "github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	"github.com/sfiera/multitalk/pkg/ddp"
 )
 
 // Helpful [cmp.Option]s

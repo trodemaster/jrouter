@@ -21,8 +21,8 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"drjosh.dev/jrouter/atalk"
 	"drjosh.dev/jrouter/atalk/atp"
+	"drjosh.dev/jrouter/atalk/ddp"
 )
 
 type GetZonesPacket struct {
@@ -80,7 +80,7 @@ func (p *GetZonesReplyPacket) MarshalTResp() (*atp.TResp, error) {
 	}
 	r.Data = b.Bytes()
 	if len(r.Data) > atp.MaxDataSize {
-		return nil, fmt.Errorf("%w [%d > %d]", atalk.ErrDataTooBig, len(r.Data), atp.MaxDataSize)
+		return nil, fmt.Errorf("%w [%d > %d]", ddp.ErrDataTooBig, len(r.Data), atp.MaxDataSize)
 	}
 	return r, nil
 }

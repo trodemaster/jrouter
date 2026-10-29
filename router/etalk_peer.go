@@ -20,7 +20,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/sfiera/multitalk/pkg/ddp"
+	"drjosh.dev/jrouter/atalk/ddp"
 )
 
 // EtherTalkPeer holds data needed to forward packets to another router on the

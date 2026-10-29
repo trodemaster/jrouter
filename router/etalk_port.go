@@ -18,7 +18,6 @@ package router
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -31,10 +30,10 @@ import (
 	"time"
 
 	"drjosh.dev/jrouter/atalk"
+	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/status"
 	"github.com/google/gopacket/pcap"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/sfiera/multitalk/pkg/ddp"
 	"github.com/sfiera/multitalk/pkg/ethernet"
 	"github.com/sfiera/multitalk/pkg/ethertalk"
 )
@@ -267,42 +266,42 @@ func (port *EtherTalkPort) Serve(ctx context.Context) {
 
 			// Workaround for strict length checking in sfiera/multitalk
 			payload := ethFrame.Payload
-			if len(payload) < 2 {
-				port.logger.Error("Couldn't unmarshal DDP packet: too small", "payload-length", len(payload))
-			}
-			if size := binary.BigEndian.Uint16(payload[:2]) & 0x3ff; len(payload) > int(size) {
-				payload = payload[:size]
-			}
+			// if len(payload) < 2 {
+			// 	port.logger.Error("Couldn't unmarshal DDP packet: too small", "payload-length", len(payload))
+			// }
+			// if size := binary.BigEndian.Uint16(payload[:2]) & 0x3ff; len(payload) > int(size) {
+			// 	payload = payload[:size]
+			// }
 
-			ddpkt := new(ddp.ExtPacket)
-			if err := ddp.ExtUnmarshal(payload, ddpkt); err != nil {
+			ddpIn, err := ddp.Unmarshal(payload, false)
+			if err != nil {
 				port.logger.Error("Couldn't unmarshal DDP packet", "error", err)
 				continue
 			}
 
 			promLabels := prometheus.Labels{
 				"port":       port.device,
-				"src_net":    strconv.Itoa(int(ddpkt.SrcNet)),
-				"src_node":   strconv.Itoa(int(ddpkt.SrcNode)),
-				"src_socket": strconv.Itoa(int(ddpkt.SrcSocket)),
-				"dst_net":    strconv.Itoa(int(ddpkt.DstNet)),
-				"dst_node":   strconv.Itoa(int(ddpkt.DstNode)),
-				"dst_socket": strconv.Itoa(int(ddpkt.DstSocket)),
-				"proto":      strconv.Itoa(int(ddpkt.Proto)),
+				"src_net":    strconv.Itoa(int(ddpIn.SrcNet)),
+				"src_node":   strconv.Itoa(int(ddpIn.SrcNode)),
+				"src_socket": strconv.Itoa(int(ddpIn.SrcSocket)),
+				"dst_net":    strconv.Itoa(int(ddpIn.DstNet)),
+				"dst_node":   strconv.Itoa(int(ddpIn.DstNode)),
+				"dst_socket": strconv.Itoa(int(ddpIn.DstSocket)),
+				"proto":      strconv.Itoa(int(ddpIn.Proto)),
 			}
 			atalkPacketsInCounter.With(promLabels).Inc()
 			atalkBytesInCounter.With(promLabels).Add(float64(len(rawPkt)))
 
 			// port.Logger.Debug(fmt.Sprintf("DDP: src (%d.%d s %d) dst (%d.%d s %d) proto %d data len %d",
-			// 	ddpkt.SrcNet, ddpkt.SrcNode, ddpkt.SrcSocket,
-			// 	ddpkt.DstNet, ddpkt.DstNode, ddpkt.DstSocket,
-			// 	ddpkt.Proto, len(ddpkt.Data)))
+			// 	ddpIn.SrcNet, ddpIn.SrcNode, ddpIn.SrcSocket,
+			// 	ddpIn.DstNet, ddpIn.DstNode, ddpIn.DstSocket,
+			// 	ddpIn.Proto, len(ddpIn.Data)))
 
 			// Glean address info for AMT, but only if SrcNet is our net
 			// (If it's not our net, then it was routed from elsewhere, and
 			// we'd be filling the AMT with entries for a router.)
-			if ddpkt.SrcNet >= port.netStart && ddpkt.SrcNet <= port.netEnd {
-				srcAddr := ddp.Addr{Network: ddpkt.SrcNet, Node: ddpkt.SrcNode}
+			if ddpIn.SrcNet >= port.netStart && ddpIn.SrcNet <= port.netEnd {
+				srcAddr := ddp.Addr{Network: ddpIn.SrcNet, Node: ddpIn.SrcNode}
 				port.aarpMachine.learn(srcAddr, ethFrame.Src)
 				// port.Logger.Debug(fmt.Sprintf("DDP: Gleaned that %d.%d -> %v", srcAddr.Network, srcAddr.Node, ethFrame.Src))
 			}
@@ -320,9 +319,9 @@ func (port *EtherTalkPort) Serve(ctx context.Context) {
 			// connected. Packets whose destination network number is 0 are
 			// addressed to a node on the local network."
 			// TODO: more generic routing
-			if ddpkt.DstNet != 0 && !(ddpkt.DstNet >= port.netStart && ddpkt.DstNet <= port.netEnd) {
+			if ddpIn.DstNet != ddp.NetworkLocal && !(ddpIn.DstNet >= port.netStart && ddpIn.DstNet <= port.netEnd) {
 				// Is it for a network in the routing table?
-				if err := port.router.Forward(ctx, ddpkt); err != nil {
+				if err := port.router.Forward(ctx, ddpIn); err != nil {
 					port.logger.Error("DDP: Couldn't forward packet", "error", err)
 				}
 				continue
@@ -332,33 +331,33 @@ func (port *EtherTalkPort) Serve(ctx context.Context) {
 			// "Node ID 0 indicates any router on the network"- I'm a router
 			// "node ID $FF indicates either a network-wide or zone-specific
 			// broadcast"- that's relevant
-			if ddpkt.DstNode != 0 && ddpkt.DstNode != 0xff && ddpkt.DstNode != myAddr.Proto.Node {
+			if ddpIn.DstNode != ddp.NodeAnyRouter && ddpIn.DstNode != ddp.NodeBroadcast && ddpIn.DstNode != myAddr.Proto.Node {
 				continue
 			}
 
-			switch ddpkt.DstSocket {
-			case 1: // The RTMP socket
-				if err := port.HandleRTMP(ctx, ddpkt); err != nil {
+			switch ddpIn.DstSocket {
+			case ddp.SocketRTMP:
+				if err := port.HandleRTMP(ctx, ddpIn); err != nil {
 					port.logger.Error("RTMP: Couldn't handle packet", "error", err)
 				}
 
-			case 2: // The NIS (name information socket / NBP socket)
-				if err := port.HandleNBP(ctx, ddpkt); err != nil {
+			case ddp.SocketNBP:
+				if err := port.HandleNBP(ctx, ddpIn); err != nil {
 					port.logger.Error("NBP: Couldn't handle packet", "error", err)
 				}
 
-			case 4: // The AEP socket
-				if err := port.router.HandleAEP(ctx, ddpkt); err != nil {
+			case ddp.SocketAEP:
+				if err := port.router.HandleAEP(ctx, ddpIn); err != nil {
 					port.logger.Error("AEP: Couldn't handle packet", "error", err)
 				}
 
-			case 6: // The ZIS (zone information socket / ZIP socket)
-				if err := port.HandleZIP(ctx, ddpkt); err != nil {
+			case ddp.SocketZIP:
+				if err := port.HandleZIP(ctx, ddpIn); err != nil {
 					port.logger.Error("ZIP: Couldn't handle packet", "error", err)
 				}
 
 			default:
-				port.logger.Error("DDP: No handler for socket", "dst-socket", ddpkt.DstSocket)
+				port.logger.Error("DDP: No handler for socket", "dst-socket", ddpIn.DstSocket)
 			}
 
 		default:
@@ -375,7 +374,7 @@ func (port *EtherTalkPort) Serve(ctx context.Context) {
 // Send sends a DDP packet out this port to the destination node.
 // If pkt.DstNode = 0xFF, then the packet is broadcast.
 func (port *EtherTalkPort) Send(ctx context.Context, pkt *ddp.ExtPacket) error {
-	if pkt.DstNode == 0xFF {
+	if pkt.DstNode == ddp.NodeBroadcast {
 		return port.send(ethertalk.AppleTalkBroadcast, pkt)
 	}
 
@@ -449,34 +448,41 @@ func (port *EtherTalkPort) StatusCtx(ctx context.Context) context.Context {
 // send is used to send EtherTalk packets. dstEth is either the destination node
 // or another AppleTalk router that will forward the packet. Or it's a broadcast
 // packet and dstEth should be a broadcast hwaddr.
-func (port *EtherTalkPort) send(dstEth ethernet.Addr, pkt *ddp.ExtPacket) error {
-	outFrame, err := ethertalk.AppleTalk(port.ethernetAddr, *pkt)
+func (port *EtherTalkPort) send(dstEth ethernet.Addr, ddpOut *ddp.ExtPacket) error {
+	payload, err := ddpOut.Marshal()
+	frameOut := ethertalk.Packet{
+		EthHeader: ethertalk.EthHeader{
+			Dst:  dstEth,
+			Src:  port.ethernetAddr,
+			Size: ethertalk.LinkHeaderSize + ethertalk.SNAPProtoSize + uint16(len(payload)),
+		},
+		LinkHeader: ethertalk.SNAP,
+		SNAPProto:  ethertalk.AppleTalkProto,
+		Payload:    payload,
+	}
+
+	frameOutRaw, err := ethertalk.Marshal(frameOut)
 	if err != nil {
 		return err
 	}
-	outFrame.Dst = dstEth
-	outFrameRaw, err := ethertalk.Marshal(*outFrame)
-	if err != nil {
-		return err
-	}
-	if len(outFrameRaw) < 64 {
-		outFrameRaw = append(outFrameRaw, make([]byte, 64-len(outFrameRaw))...)
+	if len(frameOutRaw) < 64 {
+		frameOutRaw = append(frameOutRaw, make([]byte, 64-len(frameOutRaw))...)
 	}
 
 	promLabels := prometheus.Labels{
 		"port":       port.device,
-		"src_net":    strconv.Itoa(int(pkt.SrcNet)),
-		"src_node":   strconv.Itoa(int(pkt.SrcNode)),
-		"src_socket": strconv.Itoa(int(pkt.SrcSocket)),
-		"dst_net":    strconv.Itoa(int(pkt.DstNet)),
-		"dst_node":   strconv.Itoa(int(pkt.DstNode)),
-		"dst_socket": strconv.Itoa(int(pkt.DstSocket)),
-		"proto":      strconv.Itoa(int(pkt.Proto)),
+		"src_net":    strconv.Itoa(int(ddpOut.SrcNet)),
+		"src_node":   strconv.Itoa(int(ddpOut.SrcNode)),
+		"src_socket": strconv.Itoa(int(ddpOut.SrcSocket)),
+		"dst_net":    strconv.Itoa(int(ddpOut.DstNet)),
+		"dst_node":   strconv.Itoa(int(ddpOut.DstNode)),
+		"dst_socket": strconv.Itoa(int(ddpOut.DstSocket)),
+		"proto":      strconv.Itoa(int(ddpOut.Proto)),
 	}
 	atalkPacketsOutCounter.With(promLabels).Inc()
-	atalkBytesOutCounter.With(promLabels).Add(float64(len(outFrameRaw)))
+	atalkBytesOutCounter.With(promLabels).Add(float64(len(frameOutRaw)))
 
-	return port.pcapHandle.WritePacketData(outFrameRaw)
+	return port.pcapHandle.WritePacketData(frameOutRaw)
 }
 
 type outbox struct {

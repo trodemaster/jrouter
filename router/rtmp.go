@@ -21,20 +21,18 @@ import (
 	"fmt"
 	"time"
 
-	"drjosh.dev/jrouter/atalk"
+	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/atalk/rtmp"
 	"drjosh.dev/jrouter/atalk/zip"
 	"drjosh.dev/jrouter/status"
-
-	"github.com/sfiera/multitalk/pkg/ddp"
 )
 
 // RTMPMachine implements RTMP on an AppleTalk network attached to the router.
-func (port *EtherTalkPort) HandleRTMP(ctx context.Context, pkt *ddp.ExtPacket) error {
-	switch pkt.Proto {
+func (port *EtherTalkPort) HandleRTMP(ctx context.Context, ddpIn *ddp.ExtPacket) error {
+	switch ddpIn.Proto {
 	case ddp.ProtoRTMPReq:
 		// I can answer RTMP requests!
-		req, err := rtmp.UnmarshalRequestPacket(pkt.Data)
+		req, err := rtmp.UnmarshalRequestPacket(ddpIn.Data)
 		if err != nil {
 			return fmt.Errorf("unmarshal Request packet: %w", err)
 		}
@@ -52,22 +50,19 @@ func (port *EtherTalkPort) HandleRTMP(ctx context.Context, pkt *ddp.ExtPacket) e
 			if err != nil {
 				return fmt.Errorf("marshal RTMP Response packet: %w", err)
 			}
-			ddpPkt := &ddp.ExtPacket{
-				ExtHeader: ddp.ExtHeader{
-					Size:      uint16(len(respPktRaw)) + atalk.DDPExtHeaderSize,
-					Cksum:     0,
-					DstNet:    pkt.SrcNet,
-					DstNode:   pkt.SrcNode,
-					DstSocket: 1, // the RTMP socket
-					SrcNet:    port.myAddr.Network,
-					SrcNode:   port.myAddr.Node,
-					SrcSocket: 1, // the RTMP socket
-					Proto:     ddp.ProtoRTMPResp,
-				},
-				Data: respPktRaw,
+			ddpOut := &ddp.ExtPacket{
+				Checksum:  ddpIn.Checksum,
+				DstNet:    ddpIn.SrcNet,
+				DstNode:   ddpIn.SrcNode,
+				DstSocket: ddp.SocketRTMP,
+				SrcNet:    port.myAddr.Network,
+				SrcNode:   port.myAddr.Node,
+				SrcSocket: ddp.SocketRTMP,
+				Proto:     ddp.ProtoRTMPResp,
+				Data:      respPktRaw,
 			}
 
-			if err := port.router.Output(ctx, ddpPkt); err != nil {
+			if err := port.router.Output(ctx, ddpOut); err != nil {
 				return fmt.Errorf("send Response: %w", err)
 			}
 
@@ -80,22 +75,19 @@ func (port *EtherTalkPort) HandleRTMP(ctx context.Context, pkt *ddp.ExtPacket) e
 					return fmt.Errorf("marshal RTMP Data packet: %w", err)
 				}
 
-				ddpPkt := &ddp.ExtPacket{
-					ExtHeader: ddp.ExtHeader{
-						Size:      uint16(len(dataPktRaw)) + atalk.DDPExtHeaderSize,
-						Cksum:     0,
-						DstNet:    pkt.SrcNet,
-						DstNode:   pkt.SrcNode,
-						DstSocket: 1, // the RTMP socket
-						SrcNet:    port.myAddr.Network,
-						SrcNode:   port.myAddr.Node,
-						SrcSocket: 1, // the RTMP socket
-						Proto:     ddp.ProtoRTMPResp,
-					},
-					Data: dataPktRaw,
+				ddpOut := &ddp.ExtPacket{
+					Checksum:  ddpIn.Checksum,
+					DstNet:    ddpIn.SrcNet,
+					DstNode:   ddpIn.SrcNode,
+					DstSocket: ddp.SocketRTMP,
+					SrcNet:    port.myAddr.Network,
+					SrcNode:   port.myAddr.Node,
+					SrcSocket: ddp.SocketRTMP,
+					Proto:     ddp.ProtoRTMPResp,
+					Data:      dataPktRaw,
 				}
 
-				if err := port.router.Output(ctx, ddpPkt); err != nil {
+				if err := port.router.Output(ctx, ddpOut); err != nil {
 					return fmt.Errorf("send Data: %w", err)
 				}
 			}
@@ -107,7 +99,7 @@ func (port *EtherTalkPort) HandleRTMP(ctx context.Context, pkt *ddp.ExtPacket) e
 	case ddp.ProtoRTMPResp:
 		// It's a peer router on the AppleTalk network!
 		port.logger.Debug("RTMP: Got Response or Data")
-		dataPkt, err := rtmp.UnmarshalDataPacket(pkt.Data)
+		dataPkt, err := rtmp.UnmarshalDataPacket(ddpIn.Data)
 		if err != nil {
 			return fmt.Errorf("unmarshal RTMP Data packet: %w", err)
 		}
@@ -139,27 +131,25 @@ func (port *EtherTalkPort) HandleRTMP(ctx context.Context, pkt *ddp.ExtPacket) e
 			if err != nil {
 				return fmt.Errorf("marshal ZIP Query packet: %w", err)
 			}
-			outDDP := &ddp.ExtPacket{
-				ExtHeader: ddp.ExtHeader{
-					Size:      uint16(len(qryPkt)) + atalk.DDPExtHeaderSize,
-					Cksum:     0,
-					SrcNet:    port.myAddr.Network,
-					SrcNode:   port.myAddr.Node,
-					SrcSocket: 6,
-					DstNet:    pkt.SrcNet,
-					DstNode:   pkt.SrcNode,
-					DstSocket: 6, // ZIP socket
-					Proto:     ddp.ProtoZIP,
-				},
-				Data: qryPkt,
+			ddpOut := &ddp.ExtPacket{
+				Checksum:  ddpIn.Checksum,
+				SrcNet:    port.myAddr.Network,
+				SrcNode:   port.myAddr.Node,
+				SrcSocket: ddp.SocketZIP,
+				DstNet:    ddpIn.SrcNet,
+				DstNode:   ddpIn.SrcNode,
+				DstSocket: ddp.SocketZIP,
+				Proto:     ddp.ProtoZIP,
+				Data:      qryPkt,
 			}
-			if err := port.Send(ctx, outDDP); err != nil {
+
+			if err := port.Send(ctx, ddpOut); err != nil {
 				return fmt.Errorf("sending ZIP Query: %w", err)
 			}
 		}
 
 	default:
-		return fmt.Errorf("invalid DDP type %d on socket 1", pkt.Proto)
+		return fmt.Errorf("invalid DDP type %d on socket 1", ddpIn.Proto)
 	}
 
 	return nil
@@ -210,18 +200,14 @@ func (port *EtherTalkPort) broadcastRTMPData() error {
 		}
 
 		ddpPkt := &ddp.ExtPacket{
-			ExtHeader: ddp.ExtHeader{
-				Size:      uint16(len(dataPktRaw)) + atalk.DDPExtHeaderSize,
-				Cksum:     0,
-				DstNet:    0x0000, // this network
-				DstNode:   0xff,   // broadcast packet
-				DstSocket: 1,      // the RTMP socket
-				SrcNet:    port.myAddr.Network,
-				SrcNode:   port.myAddr.Node,
-				SrcSocket: 1, // the RTMP socket
-				Proto:     ddp.ProtoRTMPResp,
-			},
-			Data: dataPktRaw,
+			DstNet:    ddp.NetworkLocal,
+			DstNode:   ddp.NodeBroadcast,
+			DstSocket: ddp.SocketRTMP,
+			SrcNet:    port.myAddr.Network,
+			SrcNode:   port.myAddr.Node,
+			SrcSocket: ddp.SocketRTMP,
+			Proto:     ddp.ProtoRTMPResp,
+			Data:      dataPktRaw,
 		}
 
 		if err := port.Broadcast(ddpPkt); err != nil {
@@ -273,7 +259,7 @@ func (port *EtherTalkPort) rtmpDataPackets(splitHorizon bool) []*rtmp.DataPacket
 		size := 10 // router network + 1 + router node ID + first tuple
 		for _, nt := range rem {
 			size += nt.Size()
-			if size > atalk.DDPMaxDataSize {
+			if size > ddp.MaxDataSize {
 				break
 			}
 			chunk = append(chunk, nt)

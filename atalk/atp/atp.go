@@ -21,12 +21,12 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"drjosh.dev/jrouter/atalk"
+	"drjosh.dev/jrouter/atalk/ddp"
 )
 
 const (
 	HeaderSize  = 8
-	MaxDataSize = atalk.DDPMaxDataSize - HeaderSize // 578
+	MaxDataSize = ddp.MaxDataSize - HeaderSize // 578
 )
 
 const (
@@ -58,7 +58,7 @@ func (p *TReq) Marshal() ([]byte, error) {
 		return nil, fmt.Errorf("invalid TRel timeout indicator [%d > 4]", p.TRelTimeoutIndicator)
 	}
 	if len(p.Data) > MaxDataSize {
-		return nil, fmt.Errorf("%w [%d > %d]", atalk.ErrDataTooBig, len(p.Data), MaxDataSize)
+		return nil, fmt.Errorf("%w [%d > %d]", ddp.ErrDataTooBig, len(p.Data), MaxDataSize)
 	}
 
 	b := bytes.NewBuffer(nil)

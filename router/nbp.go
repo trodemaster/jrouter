@@ -20,52 +20,51 @@ import (
 	"context"
 	"fmt"
 
-	"drjosh.dev/jrouter/atalk"
+	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/atalk/nbp"
 	"drjosh.dev/jrouter/meta"
-	"github.com/sfiera/multitalk/pkg/ddp"
 )
 
-func (port *EtherTalkPort) HandleNBP(ctx context.Context, ddpkt *ddp.ExtPacket) error {
-	if ddpkt.Proto != ddp.ProtoNBP {
-		return fmt.Errorf("invalid DDP type %d on socket 2", ddpkt.Proto)
+func (port *EtherTalkPort) HandleNBP(ctx context.Context, ddpIn *ddp.ExtPacket) error {
+	if ddpIn.Proto != ddp.ProtoNBP {
+		return fmt.Errorf("invalid DDP type %d on socket 2", ddpIn.Proto)
 	}
 
-	nbpkt, err := nbp.Unmarshal(ddpkt.Data)
+	nbpIn, err := nbp.Unmarshal(ddpIn.Data)
 	if err != nil {
 		return fmt.Errorf("invalid packet: %w", err)
 	}
 
-	port.logger.Debug(fmt.Sprintf("NBP: Got %v id %d with tuples %v", nbpkt.Function, nbpkt.NBPID, nbpkt.Tuples))
+	port.logger.Debug(fmt.Sprintf("NBP: Got %v id %d with tuples %v", nbpIn.Function, nbpIn.NBPID, nbpIn.Tuples))
 
-	switch nbpkt.Function {
+	switch nbpIn.Function {
 	case nbp.FunctionLkUp:
 		// when in AppleTalk, do as Apple Internet Router does...
-		outDDP, err := port.helloWorldThisIsMe(nbpkt.NBPID, &nbpkt.Tuples[0])
-		if err != nil || outDDP == nil {
+		ddpOut, err := port.helloWorldThisIsMe(nbpIn.NBPID, &nbpIn.Tuples[0])
+		if err != nil || ddpOut == nil {
 			return err
 		}
 		port.logger.Debug("NBP: Replying to LkUp with LkUp-Reply for myself")
-		return port.Send(ctx, outDDP)
+		return port.Send(ctx, ddpOut)
 
 	case nbp.FunctionFwdReq:
-		return port.router.handleNBPFwdReq(ctx, ddpkt, nbpkt)
+		return port.router.handleNBPFwdReq(ctx, ddpIn, nbpIn)
 
 	case nbp.FunctionBrRq:
-		return port.handleNBPBrRq(ctx, ddpkt, nbpkt)
+		return port.handleNBPBrRq(ctx, ddpIn, nbpIn)
 
 	default:
-		return fmt.Errorf("TODO: handle function %v", nbpkt.Function)
+		return fmt.Errorf("TODO: handle function %v", nbpIn.Function)
 	}
 }
 
-func (port *EtherTalkPort) handleNBPBrRq(ctx context.Context, ddpkt *ddp.ExtPacket, nbpkt *nbp.Packet) error {
+func (port *EtherTalkPort) handleNBPBrRq(ctx context.Context, ddpIn *ddp.ExtPacket, nbpIn *nbp.Packet) error {
 	// A BrRq was addressed to us. The sender (on a local network) is aware that
 	// the network is extended and routed, and instead of broadcasting a LkUp
 	// itself, is asking us to do it.
 
 	// There must be 1!
-	tuple := &nbpkt.Tuples[0]
+	tuple := &nbpIn.Tuples[0]
 
 	// This logic would be required on a non-extended network:
 	// if tuple.Zone == "" || tuple.Zone == "*" {
@@ -85,45 +84,43 @@ func (port *EtherTalkPort) handleNBPBrRq(ctx context.Context, ddpkt *ddp.ExtPack
 			// lookups in their own zone will receive LkUp packets from themselves
 			// (actually sent by a router). The node's NBP process should expect to
 			// receive these packets and must reply to them."
-			nbpkt.Function = nbp.FunctionLkUp
-			nbpRaw, err := nbpkt.Marshal()
+			nbpIn.Function = nbp.FunctionLkUp
+			nbpRaw, err := nbpIn.Marshal()
 			if err != nil {
 				return fmt.Errorf("couldn't marshal LkUp: %v", err)
 			}
 
-			outDDP := ddp.ExtPacket{
-				ExtHeader: ddp.ExtHeader{
-					Size:      atalk.DDPExtHeaderSize + uint16(len(nbpRaw)),
-					Cksum:     0,
-					SrcNet:    port.myAddr.Network,
-					SrcNode:   port.myAddr.Node,
-					SrcSocket: 2,
-					DstNet:    0x0000, // Local network broadcast
-					DstNode:   0xFF,   // Broadcast node address within the dest network
-					DstSocket: 2,
-					Proto:     ddp.ProtoNBP,
-				},
-				Data: nbpRaw,
+			ddpOut := &ddp.ExtPacket{
+				Checksum:  ddpIn.Checksum,
+				SrcNet:    port.myAddr.Network,
+				SrcNode:   port.myAddr.Node,
+				SrcSocket: ddp.SocketNBP,
+				DstNet:    ddp.NetworkLocal,
+				DstNode:   ddp.NodeBroadcast,
+				DstSocket: ddp.SocketNBP,
+				Proto:     ddp.ProtoNBP,
+				Data:      nbpRaw,
 			}
 
 			port.logger.Debug("NBP: zone multicasting LkUp", "tuple", tuple)
-			if err := etPort.ZoneMulticast(tuple.Zone, &outDDP); err != nil {
+			if err := etPort.ZoneMulticast(tuple.Zone, ddpOut); err != nil {
 				return err
 			}
 
 			// But also...if we match the query, reply as though it was a LkUp
 			// This uses the *input* port information.
-			outDDP2, err := port.helloWorldThisIsMe(nbpkt.NBPID, tuple)
+			ddpOut2, err := port.helloWorldThisIsMe(nbpIn.NBPID, tuple)
 			if err != nil {
 				return err
 			}
-			if outDDP2 == nil {
+			if ddpOut2 == nil {
 				continue
 			}
+			ddpOut2.Checksum = ddpIn.Checksum
 			port.logger.Debug("NBP: Replying to BrRq directly with LkUp-Reply for myself")
 			// Can reply to this BrRq on the same port we got it, because it
 			// wasn't routed
-			if err := port.Send(ctx, outDDP2); err != nil {
+			if err := port.Send(ctx, ddpOut2); err != nil {
 				return err
 			}
 
@@ -133,40 +130,37 @@ func (port *EtherTalkPort) handleNBPBrRq(ctx context.Context, ddpkt *ddp.ExtPack
 		// The zone table row is *not* for a local network.
 		// Translate it into a FwdReq and route that to the routers that do have
 		// that zone as a local network.
-		nbpkt.Function = nbp.FunctionFwdReq
-		nbpRaw, err := nbpkt.Marshal()
+		nbpIn.Function = nbp.FunctionFwdReq
+		nbpRaw, err := nbpIn.Marshal()
 		if err != nil {
 			return fmt.Errorf("couldn't marshal FwdReq: %v", err)
 		}
 
-		outDDP := &ddp.ExtPacket{
-			ExtHeader: ddp.ExtHeader{
-				Size:      atalk.DDPExtHeaderSize + uint16(len(nbpRaw)),
-				Cksum:     0,
-				SrcNet:    ddpkt.SrcNet,
-				SrcNode:   ddpkt.SrcNode,
-				SrcSocket: ddpkt.SrcSocket,
-				DstNet:    route.NetStart,
-				DstNode:   0x00, // Any router for the dest network
-				DstSocket: 2,
-				Proto:     ddp.ProtoNBP,
-			},
-			Data: nbpRaw,
+		ddpOut := &ddp.ExtPacket{
+			Checksum:  ddpIn.Checksum,
+			SrcNet:    ddpIn.SrcNet,
+			SrcNode:   ddpIn.SrcNode,
+			SrcSocket: ddpIn.SrcSocket,
+			DstNet:    route.NetStart,
+			DstNode:   ddp.NodeAnyRouter,
+			DstSocket: ddp.SocketNBP,
+			Proto:     ddp.ProtoNBP,
+			Data:      nbpRaw,
 		}
 
-		if err := port.router.Output(ctx, outDDP); err != nil {
+		if err := port.router.Output(ctx, ddpOut); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (rtr *Router) handleNBPFwdReq(ctx context.Context, ddpkt *ddp.ExtPacket, nbpkt *nbp.Packet) error {
+func (rtr *Router) handleNBPFwdReq(ctx context.Context, ddpIn *ddp.ExtPacket, nbpIn *nbp.Packet) error {
 	// A FwdReq was addressed to us. That means a remote router thinks the
 	// zone is available on one or more of our local networks.
 
 	// There must be 1!
-	tuple := &nbpkt.Tuples[0]
+	tuple := &nbpIn.Tuples[0]
 
 	for _, outPort := range rtr.Ports {
 		if !outPort.availableZones.Contains(tuple.Zone) {
@@ -175,8 +169,8 @@ func (rtr *Router) handleNBPFwdReq(ctx context.Context, ddpkt *ddp.ExtPacket, nb
 		rtr.Logger.Debug("NBP: Converting FwdReq to LkUp", "tuple", tuple)
 
 		// Convert it to a LkUp and broadcast on the corresponding port
-		nbpkt.Function = nbp.FunctionLkUp
-		nbpRaw, err := nbpkt.Marshal()
+		nbpIn.Function = nbp.FunctionLkUp
+		nbpRaw, err := nbpIn.Marshal()
 		if err != nil {
 			return fmt.Errorf("couldn't marshal LkUp: %v", err)
 		}
@@ -186,20 +180,24 @@ func (rtr *Router) handleNBPFwdReq(ctx context.Context, ddpkt *ddp.ExtPacket, nb
 		// change the destination network number to $0000, so that the packet is
 		// received by all nodes on the network (within the correct zone multicast
 		// address)."
-		ddpkt.DstNet = 0x0000
-		ddpkt.DstNode = 0xFF // Broadcast node address within the dest network
-		ddpkt.Data = nbpRaw
+		// Reuse the same structure, since most of the fields are the same.
+		ddpOut := ddpIn
+		ddpOut.DstNet = ddp.NetworkLocal
+		ddpOut.DstNode = ddp.NodeBroadcast
+		ddpOut.Data = nbpRaw
 
-		if err := outPort.ZoneMulticast(tuple.Zone, ddpkt); err != nil {
+		if err := outPort.ZoneMulticast(tuple.Zone, ddpIn); err != nil {
 			return err
 		}
 
 		// But also... if it matches us, reply directly with a LkUp-Reply of our own
-		outDDP, err := outPort.helloWorldThisIsMe(nbpkt.NBPID, tuple)
-		if err != nil || outDDP == nil {
+		ddpOut2, err := outPort.helloWorldThisIsMe(nbpIn.NBPID, tuple)
+		if err != nil || ddpOut2 == nil {
 			return err
 		}
-		if err := rtr.Output(ctx, outDDP); err != nil {
+		ddpOut2.Checksum = ddpIn.Checksum
+
+		if err := rtr.Output(ctx, ddpOut2); err != nil {
 			return err
 		}
 	}
@@ -217,7 +215,7 @@ func (port *EtherTalkPort) helloWorldThisIsMe(nbpID uint8, tuple *nbp.Tuple) (*d
 	if tuple.Zone != port.defaultZoneName && tuple.Zone != "*" && tuple.Zone != "" {
 		return nil, nil
 	}
-	respPkt := &nbp.Packet{
+	nbpOut := &nbp.Packet{
 		Function: nbp.FunctionLkUpReply,
 		NBPID:    nbpID,
 		Tuples: []nbp.Tuple{
@@ -232,7 +230,7 @@ func (port *EtherTalkPort) helloWorldThisIsMe(nbpID uint8, tuple *nbp.Tuple) (*d
 			},
 		},
 	}
-	respRaw, err := respPkt.Marshal()
+	respRaw, err := nbpOut.Marshal()
 	if err != nil {
 		return nil, fmt.Errorf("couldn't marshal LkUp-Reply: %v", err)
 	}
@@ -247,17 +245,13 @@ func (port *EtherTalkPort) helloWorldThisIsMe(nbpID uint8, tuple *nbp.Tuple) (*d
 	// the original requester through DDP. It is important that the original
 	// requester's field be obtained from the address field of the NBP tuple."
 	return &ddp.ExtPacket{
-		ExtHeader: ddp.ExtHeader{
-			Size:      uint16(len(respRaw)) + atalk.DDPExtHeaderSize,
-			Cksum:     0,
-			DstNet:    tuple.Network,
-			DstNode:   tuple.Node,
-			DstSocket: tuple.Socket,
-			SrcNet:    port.myAddr.Network,
-			SrcNode:   port.myAddr.Node,
-			SrcSocket: 2,
-			Proto:     ddp.ProtoNBP,
-		},
-		Data: respRaw,
+		DstNet:    tuple.Network,
+		DstNode:   tuple.Node,
+		DstSocket: tuple.Socket,
+		SrcNet:    port.myAddr.Network,
+		SrcNode:   port.myAddr.Node,
+		SrcSocket: ddp.SocketNBP,
+		Proto:     ddp.ProtoNBP,
+		Data:      respRaw,
 	}, nil
 }

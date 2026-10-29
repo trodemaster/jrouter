@@ -21,14 +21,14 @@ import (
 	"fmt"
 
 	"drjosh.dev/jrouter/atalk/aep"
-	"github.com/sfiera/multitalk/pkg/ddp"
+	"drjosh.dev/jrouter/atalk/ddp"
 )
 
-func (rtr *Router) HandleAEP(ctx context.Context, ddpkt *ddp.ExtPacket) error {
-	if ddpkt.Proto != ddp.ProtoAEP {
-		return fmt.Errorf("invalid DDP type %d on socket 4", ddpkt.Proto)
+func (rtr *Router) HandleAEP(ctx context.Context, ddpIn *ddp.ExtPacket) error {
+	if ddpIn.Proto != ddp.ProtoAEP {
+		return fmt.Errorf("invalid DDP type %d on socket 4", ddpIn.Proto)
 	}
-	ep, err := aep.Unmarshal(ddpkt.Data)
+	ep, err := aep.Unmarshal(ddpIn.Data)
 	if err != nil {
 		return err
 	}
@@ -42,12 +42,12 @@ func (rtr *Router) HandleAEP(ctx context.Context, ddpkt *ddp.ExtPacket) error {
 		// Uno Reverso the packet
 		// "The client can send the Echo Request datagram through any socket
 		// the client has open, and the Echo Reply will come back to this socket."
-		ddpkt.DstNet, ddpkt.SrcNet = ddpkt.SrcNet, ddpkt.DstNet
-		ddpkt.DstNode, ddpkt.SrcNode = ddpkt.SrcNode, ddpkt.DstNode
-		ddpkt.DstSocket, ddpkt.SrcSocket = ddpkt.SrcSocket, ddpkt.DstSocket
-		ddpkt.Data[0] = byte(aep.EchoReply)
+		ddpIn.DstNet, ddpIn.SrcNet = ddpIn.SrcNet, ddpIn.DstNet
+		ddpIn.DstNode, ddpIn.SrcNode = ddpIn.SrcNode, ddpIn.DstNode
+		ddpIn.DstSocket, ddpIn.SrcSocket = ddpIn.SrcSocket, ddpIn.DstSocket
+		ddpIn.Data[0] = byte(aep.EchoReply)
 
-		return rtr.Output(ctx, ddpkt)
+		return rtr.Output(ctx, ddpIn)
 
 	default:
 		return fmt.Errorf("invalid AEP function %d", ep.Function)

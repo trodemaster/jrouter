@@ -24,10 +24,10 @@ import (
 	"sync"
 	"time"
 
+	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/status"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sfiera/multitalk/pkg/aarp"
-	"github.com/sfiera/multitalk/pkg/ddp"
 	"github.com/sfiera/multitalk/pkg/ethernet"
 	"github.com/sfiera/multitalk/pkg/ethertalk"
 )
@@ -189,44 +189,44 @@ func (a *AARPMachine) Run(ctx context.Context) error {
 				payload = payload[:aarpBodyLength]
 			}
 
-			var aapkt aarp.Packet
-			if err := aarp.Unmarshal(payload, &aapkt); err != nil {
+			var aarpIn aarp.Packet
+			if err := aarp.Unmarshal(payload, &aarpIn); err != nil {
 				a.logger.Error("AARP: Couldn't unmarshal packet", "error", err)
 				continue
 			}
 
-			switch aapkt.Opcode {
+			switch aarpIn.Opcode {
 			case aarp.RequestOp:
 				a.logger.Debug(fmt.Sprintf("AARP: Who has %d.%d? Tell %d.%d",
-					aapkt.Dst.Proto.Network, aapkt.Dst.Proto.Node,
-					aapkt.Src.Proto.Network, aapkt.Src.Proto.Node,
+					aarpIn.Dst.Proto.Network, aarpIn.Dst.Proto.Node,
+					aarpIn.Src.Proto.Network, aarpIn.Src.Proto.Node,
 				))
-				// Glean that aapkt.Src.Proto -> aapkt.Src.Hardware
-				a.addressMappingTable.learn(aapkt.Src.Proto, aapkt.Src.Hardware)
-				// a.logger.Debug(fmt.Sprintf("AARP: Gleaned that %d.%d -> %v", aapkt.Src.Proto.Network, aapkt.Src.Proto.Node, aapkt.Src.Hardware))
+				// Glean that aarpIn.Src.Proto -> aarpIn.Src.Hardware
+				a.addressMappingTable.learn(aarpIn.Src.Proto, aarpIn.Src.Hardware)
+				// a.logger.Debug(fmt.Sprintf("AARP: Gleaned that %d.%d -> %v", aarpIn.Src.Proto.Network, aarpIn.Src.Proto.Node, aarpIn.Src.Hardware))
 
-				if aapkt.Dst.Proto != a.myAddr.Proto {
-					a.logger.Debug(fmt.Sprintf("AARP: not replying to request for %d.%d (not my address)", aapkt.Dst.Proto.Network, aapkt.Dst.Proto.Node))
+				if aarpIn.Dst.Proto != a.myAddr.Proto {
+					a.logger.Debug(fmt.Sprintf("AARP: not replying to request for %d.%d (not my address)", aarpIn.Dst.Proto.Network, aarpIn.Dst.Proto.Node))
 					continue
 				}
 				if !a.assigned {
-					a.logger.Debug(fmt.Sprintf("AARP: not replying to request for %d.%d (address still tentative)", aapkt.Dst.Proto.Network, aapkt.Dst.Proto.Node))
+					a.logger.Debug(fmt.Sprintf("AARP: not replying to request for %d.%d (address still tentative)", aarpIn.Dst.Proto.Network, aarpIn.Dst.Proto.Node))
 					continue
 				}
 
 				// Hey that's me! Let them know!
-				if err := a.heyThatsMe(aapkt.Src); err != nil {
+				if err := a.heyThatsMe(aarpIn.Src); err != nil {
 					a.logger.Error("AARP: Couldn't respond to Request", "error", err)
 					continue
 				}
 
 			case aarp.ResponseOp:
 				a.logger.Debug(fmt.Sprintf("AARP: %d.%d is at %v",
-					aapkt.Dst.Proto.Network, aapkt.Dst.Proto.Node, aapkt.Dst.Hardware,
+					aarpIn.Dst.Proto.Network, aarpIn.Dst.Proto.Node, aarpIn.Dst.Hardware,
 				))
-				a.addressMappingTable.learn(aapkt.Dst.Proto, aapkt.Dst.Hardware)
+				a.addressMappingTable.learn(aarpIn.Dst.Proto, aarpIn.Dst.Hardware)
 
-				if aapkt.Dst.Proto != a.myAddr.Proto {
+				if aarpIn.Dst.Proto != a.myAddr.Proto {
 					continue
 				}
 				if !a.assigned {
@@ -235,11 +235,11 @@ func (a *AARPMachine) Run(ctx context.Context) error {
 
 			case aarp.ProbeOp:
 				a.logger.Debug(fmt.Sprintf("AARP: %v probing to see if %d.%d is available",
-					aapkt.Src.Hardware, aapkt.Src.Proto.Network, aapkt.Src.Proto.Node,
+					aarpIn.Src.Hardware, aarpIn.Src.Proto.Network, aarpIn.Src.Proto.Node,
 				))
 				// AMT should not be updated, because the address is tentative
 
-				if aapkt.Dst.Proto != a.myAddr.Proto {
+				if aarpIn.Dst.Proto != a.myAddr.Proto {
 					continue
 				}
 				if !a.assigned {
@@ -248,7 +248,7 @@ func (a *AARPMachine) Run(ctx context.Context) error {
 					continue
 				}
 
-				if err := a.heyThatsMe(aapkt.Src); err != nil {
+				if err := a.heyThatsMe(aarpIn.Src); err != nil {
 					a.logger.Error("AARP: Couldn't respond to Probe", "error", err)
 					continue
 				}

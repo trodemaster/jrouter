@@ -20,7 +20,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/sfiera/multitalk/pkg/ddp"
+	"drjosh.dev/jrouter/atalk/ddp"
 )
 
 const (

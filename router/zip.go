@@ -22,69 +22,66 @@ import (
 
 	"drjosh.dev/jrouter/atalk"
 	"drjosh.dev/jrouter/atalk/atp"
+	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/atalk/zip"
-	"github.com/sfiera/multitalk/pkg/ddp"
 	"github.com/sfiera/multitalk/pkg/ethernet"
 )
 
-func (port *EtherTalkPort) HandleZIP(ctx context.Context, ddpkt *ddp.ExtPacket) error {
-	switch ddpkt.Proto {
+func (port *EtherTalkPort) HandleZIP(ctx context.Context, ddpIn *ddp.ExtPacket) error {
+	switch ddpIn.Proto {
 	case ddp.ProtoATP:
-		return port.handleZIPATP(ctx, ddpkt)
+		return port.handleZIPATP(ctx, ddpIn)
 
 	case ddp.ProtoZIP:
-		return port.handleZIPZIP(ctx, ddpkt)
+		return port.handleZIPZIP(ctx, ddpIn)
 
 	default:
-		return fmt.Errorf("invalid DDP type %d on socket 6", ddpkt.Proto)
+		return fmt.Errorf("invalid DDP type %d on socket 6", ddpIn.Proto)
 	}
 }
 
-func (port *EtherTalkPort) handleZIPZIP(ctx context.Context, ddpkt *ddp.ExtPacket) error {
-	zipkt, err := zip.UnmarshalPacket(ddpkt.Data)
+func (port *EtherTalkPort) handleZIPZIP(ctx context.Context, ddpIn *ddp.ExtPacket) error {
+	zipIn, err := zip.UnmarshalPacket(ddpIn.Data)
 	if err != nil {
 		return err
 	}
 
-	switch zipkt := zipkt.(type) {
+	switch zipIn := zipIn.(type) {
 	case *zip.QueryPacket:
-		return port.handleZIPQuery(ctx, ddpkt, zipkt)
+		return port.handleZIPQuery(ctx, ddpIn, zipIn)
 
 	case *zip.ReplyPacket:
-		return port.handleZIPReply(zipkt)
+		return port.handleZIPReply(zipIn)
 
 	case *zip.GetNetInfoPacket:
-		return port.handleZIPGetNetInfo(ctx, ddpkt, zipkt)
+		return port.handleZIPGetNetInfo(ctx, ddpIn, zipIn)
 
 	default:
-		return fmt.Errorf("TODO: handle type %T", zipkt)
+		return fmt.Errorf("TODO: handle type %T", zipIn)
 	}
 }
 
-func (port *EtherTalkPort) handleZIPQuery(ctx context.Context, ddpkt *ddp.ExtPacket, zipkt *zip.QueryPacket) error {
-	port.logger.Debug("ZIP: Got Query for networks", "networks", zipkt.Networks)
-	networks := port.router.RouteTable.ZonesForNetworks(zipkt.Networks)
+func (port *EtherTalkPort) handleZIPQuery(ctx context.Context, ddpIn *ddp.ExtPacket, zipIn *zip.QueryPacket) error {
+	port.logger.Debug("ZIP: Got Query for networks", "networks", zipIn.Networks)
+	networks := port.router.RouteTable.ZonesForNetworks(zipIn.Networks)
 
 	sendReply := func(resp *zip.ReplyPacket) error {
 		respRaw, err := resp.Marshal()
 		if err != nil {
 			return fmt.Errorf("couldn't marshal %T: %w", resp, err)
 		}
-		outDDP := &ddp.ExtPacket{
-			ExtHeader: ddp.ExtHeader{
-				Size:      uint16(len(respRaw)) + atalk.DDPExtHeaderSize,
-				Cksum:     0,
-				DstNet:    ddpkt.SrcNet,
-				DstNode:   ddpkt.SrcNode,
-				DstSocket: ddpkt.SrcSocket,
-				SrcNet:    port.myAddr.Network,
-				SrcNode:   port.myAddr.Node,
-				SrcSocket: 6,
-				Proto:     ddp.ProtoZIP,
-			},
-			Data: respRaw,
+		ddpOut := &ddp.ExtPacket{
+			Checksum:  ddpIn.Checksum,
+			DstNet:    ddpIn.SrcNet,
+			DstNode:   ddpIn.SrcNode,
+			DstSocket: ddpIn.SrcSocket,
+			SrcNet:    port.myAddr.Network,
+			SrcNode:   port.myAddr.Node,
+			SrcSocket: ddp.SocketZIP,
+			Proto:     ddp.ProtoZIP,
+			Data:      respRaw,
 		}
-		return port.Send(ctx, outDDP)
+		return port.Send(ctx, ddpOut)
 	}
 
 	// Inside AppleTalk SE, pp 8-11:
@@ -105,7 +102,7 @@ func (port *EtherTalkPort) handleZIPQuery(ctx context.Context, ddpkt *ddp.ExtPac
 		}
 	}
 
-	if size <= atalk.DDPMaxDataSize {
+	if size <= ddp.MaxDataSize {
 		// Send one non-extended reply packet with all the data
 		port.logger.Debug("ZIP: Replying with non-extended Reply", "networks", networks)
 		return sendReply(&zip.ReplyPacket{
@@ -127,7 +124,7 @@ func (port *EtherTalkPort) handleZIPQuery(ctx context.Context, ddpkt *ddp.ExtPac
 			var chunk []string // chunk: zone names to send now
 			for _, z := range rem {
 				size += 3 + len(z)
-				if size > atalk.DDPMaxDataSize {
+				if size > ddp.MaxDataSize {
 					break
 				}
 				chunk = append(chunk, z)
@@ -156,11 +153,11 @@ func (port *EtherTalkPort) handleZIPQuery(ctx context.Context, ddpkt *ddp.ExtPac
 	return nil
 }
 
-func (port *EtherTalkPort) handleZIPReply(zipkt *zip.ReplyPacket) error {
-	port.logger.Debug("ZIP: Got Reply", "networks", zipkt.Networks)
+func (port *EtherTalkPort) handleZIPReply(zipIn *zip.ReplyPacket) error {
+	port.logger.Debug("ZIP: Got Reply", "networks", zipIn.Networks)
 
 	// Integrate new zone information into route table.
-	for n, zs := range zipkt.Networks {
+	for n, zs := range zipIn.Networks {
 		if err := port.router.RouteTable.AddZonesToNetwork(n, zs...); err != nil {
 			return err
 		}
@@ -168,17 +165,17 @@ func (port *EtherTalkPort) handleZIPReply(zipkt *zip.ReplyPacket) error {
 	return nil
 }
 
-func (port *EtherTalkPort) handleZIPGetNetInfo(ctx context.Context, ddpkt *ddp.ExtPacket, zipkt *zip.GetNetInfoPacket) error {
-	port.logger.Debug("ZIP: Got GetNetInfo", "zone", zipkt.ZoneName)
+func (port *EtherTalkPort) handleZIPGetNetInfo(ctx context.Context, ddpIn *ddp.ExtPacket, zipIn *zip.GetNetInfoPacket) error {
+	port.logger.Debug("ZIP: Got GetNetInfo", "zone", zipIn.ZoneName)
 
 	// The request is zoneValid if the zone name is available on this network.
-	zoneValid := port.availableZones.Contains(zipkt.ZoneName)
+	zoneValid := port.availableZones.Contains(zipIn.ZoneName)
 
 	// The multicast address we return depends on the validity of the zone
 	// name.
 	var mcastAddr ethernet.Addr
 	if zoneValid {
-		mcastAddr = atalk.MulticastAddr(zipkt.ZoneName)
+		mcastAddr = atalk.MulticastAddr(zipIn.ZoneName)
 	} else {
 		mcastAddr = atalk.MulticastAddr(port.defaultZoneName)
 	}
@@ -189,7 +186,7 @@ func (port *EtherTalkPort) handleZIPGetNetInfo(ctx context.Context, ddpkt *ddp.E
 		OnlyOneZone:   len(port.availableZones) == 1,
 		NetStart:      port.netStart,
 		NetEnd:        port.netEnd,
-		ZoneName:      zipkt.ZoneName, // has to match request
+		ZoneName:      zipIn.ZoneName, // has to match request
 		MulticastAddr: mcastAddr,
 	}
 	// The default zone name is only returned if the requested zone name is
@@ -212,38 +209,35 @@ func (port *EtherTalkPort) handleZIPGetNetInfo(ctx context.Context, ddpkt *ddp.E
 	// assigned to the node's network. In these cases,
 	// if the request was sent via a broadcast, the
 	// routers should respond with a broadcast."
-	outDDP := &ddp.ExtPacket{
-		ExtHeader: ddp.ExtHeader{
-			Size:      uint16(len(respRaw)) + atalk.DDPExtHeaderSize,
-			Cksum:     0,
-			DstNet:    ddpkt.SrcNet,
-			DstNode:   ddpkt.SrcNode,
-			DstSocket: ddpkt.SrcSocket,
-			SrcNet:    port.myAddr.Network,
-			SrcNode:   port.myAddr.Node,
-			SrcSocket: 6,
-			Proto:     ddp.ProtoZIP,
-		},
-		Data: respRaw,
+	ddpOut := &ddp.ExtPacket{
+		Checksum:  ddpIn.Checksum,
+		DstNet:    ddpIn.SrcNet,
+		DstNode:   ddpIn.SrcNode,
+		DstSocket: ddpIn.SrcSocket,
+		SrcNet:    port.myAddr.Network,
+		SrcNode:   port.myAddr.Node,
+		SrcSocket: ddp.SocketZIP,
+		Proto:     ddp.ProtoZIP,
+		Data:      respRaw,
 	}
 	// If it arrived as a broadcast, send the reply as a broadcast.
-	if ddpkt.DstNet == 0x0000 {
-		outDDP.DstNet = 0x0000
+	if ddpIn.DstNet == ddp.NetworkLocal {
+		ddpOut.DstNet = ddp.NetworkLocal
 	}
-	if ddpkt.DstNode == 0xFF {
-		outDDP.DstNode = 0xFF
+	if ddpIn.DstNode == ddp.NodeBroadcast {
+		ddpOut.DstNode = ddp.NodeBroadcast
 	}
-	return port.Send(ctx, outDDP)
+	return port.Send(ctx, ddpOut)
 }
 
-func (port *EtherTalkPort) handleZIPATP(ctx context.Context, ddpkt *ddp.ExtPacket) error {
-	atpkt, err := atp.UnmarshalPacket(ddpkt.Data)
+func (port *EtherTalkPort) handleZIPATP(ctx context.Context, ddpIn *ddp.ExtPacket) error {
+	atpkt, err := atp.UnmarshalPacket(ddpIn.Data)
 	if err != nil {
 		return err
 	}
 	switch atpkt := atpkt.(type) {
 	case *atp.TReq:
-		return port.handleZIPTReq(ctx, ddpkt, atpkt)
+		return port.handleZIPTReq(ctx, ddpIn, atpkt)
 
 	case *atp.TResp:
 		return fmt.Errorf("TODO: support handling ZIP ATP replies?")
@@ -253,8 +247,8 @@ func (port *EtherTalkPort) handleZIPATP(ctx context.Context, ddpkt *ddp.ExtPacke
 	}
 }
 
-func (port *EtherTalkPort) handleZIPTReq(ctx context.Context, ddpkt *ddp.ExtPacket, atpkt *atp.TReq) error {
-	gzl, err := zip.UnmarshalTReq(atpkt)
+func (port *EtherTalkPort) handleZIPTReq(ctx context.Context, ddpIn *ddp.ExtPacket, atpIn *atp.TReq) error {
+	gzl, err := zip.UnmarshalTReq(atpIn)
 	if err != nil {
 		return err
 	}
@@ -311,19 +305,17 @@ func (port *EtherTalkPort) handleZIPTReq(ctx context.Context, ddpkt *ddp.ExtPack
 	if err != nil {
 		return err
 	}
-	respDDP := &ddp.ExtPacket{
-		ExtHeader: ddp.ExtHeader{
-			Size:      uint16(len(ddpBody)) + atalk.DDPExtHeaderSize,
-			Cksum:     0,
-			DstNet:    ddpkt.SrcNet,
-			DstNode:   ddpkt.SrcNode,
-			DstSocket: ddpkt.SrcSocket,
-			SrcNet:    port.myAddr.Network,
-			SrcNode:   port.myAddr.Node,
-			SrcSocket: 6,
-			Proto:     ddp.ProtoATP,
-		},
-		Data: ddpBody,
+	ddpOut := &ddp.ExtPacket{
+		Checksum:  ddpIn.Checksum,
+		DstNet:    ddpIn.SrcNet,
+		DstNode:   ddpIn.SrcNode,
+		DstSocket: ddpIn.SrcSocket,
+		SrcNet:    port.myAddr.Network,
+		SrcNode:   port.myAddr.Node,
+		SrcSocket: ddp.SocketZIP,
+		Proto:     ddp.ProtoATP,
+		Data:      ddpBody,
 	}
-	return port.Send(ctx, respDDP)
+
+	return port.Send(ctx, ddpOut)
 }

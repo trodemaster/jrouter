@@ -22,7 +22,7 @@ import (
 	"io"
 	"sync/atomic"
 
-	"github.com/sfiera/multitalk/pkg/ddp"
+	"drjosh.dev/jrouter/atalk/ddp"
 )
 
 // TrHeader represent an AURP-Tr packet header. It includes the domain header.

@@ -26,10 +26,10 @@ import (
 	"sync"
 	"time"
 
+	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/aurp"
 	"drjosh.dev/jrouter/status"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/sfiera/multitalk/pkg/ddp"
 )
 
 // AURPInput is a packet listening loop on a UDP connection for AURP.
@@ -124,32 +124,32 @@ func (r *Router) AURPInput(ctx context.Context, logger *slog.Logger, wg *sync.Wa
 			}
 
 			// Route or otherwise handle the encapsulated AppleTalk traffic
-			ddpkt := new(ddp.ExtPacket)
-			if err := ddp.ExtUnmarshal(tpkt.Data, ddpkt); err != nil {
+			ddpIn, err := ddp.Unmarshal(tpkt.Data, false)
+			if err != nil {
 				logger.Error("AURP: Couldn't unmarshal encapsulated DDP packet", "error", err)
 				continue
 			}
 			// logger.Debug(fmt.Sprintf("DDP/AURP: Got %d.%d.%d -> %d.%d.%d proto %d data len %d",
-			// 	ddpkt.SrcNet, ddpkt.SrcNode, ddpkt.SrcSocket,
-			// 	ddpkt.DstNet, ddpkt.DstNode, ddpkt.DstSocket,
-			// 	ddpkt.Proto, len(ddpkt.Data)))
+			//  ddpIn.SrcNet, ddpIn.SrcNode, ddpIn.SrcSocket,
+			// 	ddpIn.DstNet, ddpIn.DstNode, ddpIn.DstSocket,
+			// 	ddpIn.Proto, len(ddpIn.Data)))
 
 			// Is it addressed to me?
 			var localPort *EtherTalkPort
 			for _, port := range r.Ports {
-				if ddpkt.DstNet >= port.netStart && ddpkt.DstNet <= port.netEnd {
+				if ddpIn.DstNet >= port.netStart && ddpIn.DstNet <= port.netEnd {
 					localPort = port
 					break
 				}
 			}
-			if ddpkt.DstNode == 0 && localPort != nil { // Node 0 = any router for the network = me
+			if ddpIn.DstNode == ddp.NodeAnyRouter && localPort != nil {
 				// Is it NBP? FwdReq needs translating.
-				if ddpkt.DstSocket != 2 {
-					logger.Debug("DDP/AURP: I don't have anything 'listening' on that socket", "dst-socket", ddpkt.DstSocket)
+				if ddpIn.DstSocket != ddp.SocketNBP {
+					logger.Debug("DDP/AURP: I don't have anything 'listening' on that socket", "dst-socket", ddpIn.DstSocket)
 					continue
 				}
 				// It's NBP, specifically it should be a FwdReq
-				if err := r.HandleNBPFromAURP(ctx, ddpkt); err != nil {
+				if err := r.HandleNBPFromAURP(ctx, ddpIn); err != nil {
 					logger.Error("NBP/DDP/AURP handling", "error", err)
 				}
 				continue
@@ -161,7 +161,7 @@ func (r *Router) AURPInput(ctx context.Context, logger *slog.Logger, wg *sync.Wa
 			// incremented when it was sent by the remote peer. (To put it
 			// another way, the whole network of AURP nodes acts as one huge
 			// "router".) Hence rooter.Output and not rooter.Forward.
-			if err := r.Output(ctx, ddpkt); err != nil {
+			if err := r.Output(ctx, ddpIn); err != nil {
 				logger.Error("DDP/AURP: Couldn't route packet", "error", err)
 			}
 

@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/sfiera/multitalk/pkg/ddp"
+	"drjosh.dev/jrouter/atalk/ddp"
 )
 
 type RIReqPacket struct {

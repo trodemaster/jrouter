@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/sfiera/multitalk/pkg/ddp"
+	"drjosh.dev/jrouter/atalk/ddp"
 	"go.yaml.in/yaml/v3"
 )
 

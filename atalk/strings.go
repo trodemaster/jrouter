@@ -17,6 +17,7 @@
 package atalk
 
 import (
+	"cmp"
 	"math/bits"
 
 	"github.com/sfiera/multitalk/pkg/ethernet"
@@ -69,39 +70,45 @@ var toUpperMap = [256]byte{
 	0xCF: 0xCE,
 }
 
-func Checksum(s string) uint16 {
+// Checksum computes the checksum of some data, using the algorithm from Inside
+// Appletalk. It is used for (optional) DDP checksums, and choosing multicast
+// addresses from zone names.
+type Checksum uint16
+
+// Sum returns the resulting checksum.
+func (c Checksum) Sum() uint16 {
 	// Inside AppleTalk, pp 4-17 and pp 8-18
-	var cksum uint16
-	for _, b := range []byte(s) {
-		cksum += uint16(b)
-		cksum = bits.RotateLeft16(cksum, 1)
-	}
-	if cksum == 0 {
-		cksum = 0xFFFF
-	}
-	return cksum
+	return cmp.Or(uint16(c), 0xFFFF)
 }
 
-func ToUpper(s string) string {
-	// Inside Appletalk, appendix D
-	sb := []byte(s)
-	out := make([]byte, len(sb))
-	for i, b := range sb {
-		if u := toUpperMap[b]; u != 0 {
-			out[i] = u
-		} else {
-			out[i] = b
-		}
+// Write adds more data to the checksum. It never errors.
+func (c *Checksum) Write(s []byte) (int, error) {
+	// Inside AppleTalk, pp 4-17 and pp 8-18
+	for _, b := range s {
+		*c += Checksum(b)
+		*c = Checksum(bits.RotateLeft16(uint16(*c), 1))
 	}
-	return string(out)
+	return len(s), nil
 }
 
+// ToUpper translates a string into upper case using the translation from
+// Inside AppleTalk appendix D.
+func ToUpper(s []byte) []byte {
+	out := make([]byte, len(s))
+	for i, b := range s {
+		out[i] = cmp.Or(toUpperMap[b], b)
+	}
+	return out
+}
+
+// MulticastAddr computes the multicast Ethernet address from a zone name.
 func MulticastAddr(zone string) ethernet.Addr {
 	if zone == "" || zone == "*" {
 		return ethertalk.AppleTalkBroadcast
 	}
 
 	// Inside AppleTalk, pp 3-10 and pp 8-18
-	h := Checksum(ToUpper(zone))
-	return ethernet.Addr{0x09, 0x00, 0x07, 0x00, 0x00, byte(h % 0xFD)}
+	var h Checksum
+	h.Write(ToUpper([]byte(zone)))
+	return ethernet.Addr{0x09, 0x00, 0x07, 0x00, 0x00, byte(h.Sum() % 0xFD)}
 }

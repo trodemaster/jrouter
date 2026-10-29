@@ -20,21 +20,21 @@ import (
 	"context"
 	"fmt"
 
+	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/atalk/nbp"
-	"github.com/sfiera/multitalk/pkg/ddp"
 )
 
-func (rtr *Router) HandleNBPFromAURP(ctx context.Context, ddpkt *ddp.ExtPacket) error {
-	if ddpkt.Proto != ddp.ProtoNBP {
-		return fmt.Errorf("invalid DDP type %d on socket 2", ddpkt.Proto)
+func (rtr *Router) HandleNBPFromAURP(ctx context.Context, ddpIn *ddp.ExtPacket) error {
+	if ddpIn.Proto != ddp.ProtoNBP {
+		return fmt.Errorf("invalid DDP type %d on socket 2", ddpIn.Proto)
 	}
-	nbpkt, err := nbp.Unmarshal(ddpkt.Data)
+	nbpIn, err := nbp.Unmarshal(ddpIn.Data)
 	if err != nil {
 		return fmt.Errorf("invalid NBP packet: %v", err)
 	}
-	if nbpkt.Function != nbp.FunctionFwdReq {
+	if nbpIn.Function != nbp.FunctionFwdReq {
 		// It's something else??
-		return fmt.Errorf("can't handle %v", nbpkt.Function)
+		return fmt.Errorf("can't handle %v", nbpIn.Function)
 	}
-	return rtr.handleNBPFwdReq(ctx, ddpkt, nbpkt)
+	return rtr.handleNBPFwdReq(ctx, ddpIn, nbpIn)
 }

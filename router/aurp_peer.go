@@ -27,9 +27,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/aurp"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/sfiera/multitalk/pkg/ddp"
 )
 
 const (
@@ -156,8 +156,8 @@ func (p *AURPPeer) BestNetworkChanged(oldBest, newBest Route) {
 
 // Forward encapsulates the DDP packet in an AURP AppleTalkPacket and sends it
 // to the remote peer router.
-func (p *AURPPeer) Forward(_ context.Context, ddpkt *ddp.ExtPacket) error {
-	outPkt, err := ddp.ExtMarshal(*ddpkt)
+func (p *AURPPeer) Forward(_ context.Context, ddpOut *ddp.ExtPacket) error {
+	outPkt, err := ddpOut.Marshal()
 	if err != nil {
 		return err
 	}

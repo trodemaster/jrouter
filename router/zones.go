@@ -20,7 +20,7 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/sfiera/multitalk/pkg/ddp"
+	"drjosh.dev/jrouter/atalk/ddp"
 )
 
 // AddZonesToRoute adds zone names to the network.
