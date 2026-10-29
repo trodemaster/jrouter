@@ -96,7 +96,7 @@ func (t *AURPPeerTable) LookupOrCreate(
 		ReceiveCh:      make(chan aurp.RoutingPacket, 1024),
 		RouteTable:     routes,
 
-		logger:      logger.With("raddr", raddr, "remote-di", remoteDI),
+		logger:      logger.With("raddr", raddr, "remote-di", remoteDI.String()),
 		reconnectCh: make(chan struct{}, 1),
 	}
 
