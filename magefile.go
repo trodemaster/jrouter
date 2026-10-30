@@ -81,19 +81,6 @@ func Binary() error {
 	return cmd.Run()
 }
 
-// LinuxBinary builds a Linux binary for the given arch using a Docker container.
-func LinuxBinary(arch string) error {
-	if arch == "" {
-		arch = runtime.GOARCH
-	}
-	mg.Deps(MkdirDist, BuildCompose)
-
-	cmd := exec.Command("docker", "compose", "-f", "docker-compose-build.yml", "up", "build-"+arch)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
-}
-
 // Binaries builds binaries for all supported platforms (linux_{arm64,amd64}).
 func Binaries() error {
 	mg.Deps(MkdirDist, BuildCompose)
@@ -112,46 +99,21 @@ func BuildCompose() error {
 	return cmd.Run()
 }
 
-// Container builds a container image for the current arch and loads it into the
-// local Docker.
-func Container() error {
-	mg.Deps(MkdirDist, LinuxBinary)
-
-	buildArgs, err := dockerBuildArgs()
-	if err != nil {
-		return err
-	}
-
-	args := append(buildArgs, ".")
-
-	cmd := exec.Command("docker", args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
-}
-
 // Containers builds container images for all supported platforms
 // (linux_{arm64,amd64})..
 func Containers() error {
-	mg.Deps(MkdirDist, Binaries)
-
-	args, err := dockerBuildxArgs(false)
-	if err != nil {
-		return err
-	}
-
-	cmd := exec.Command("docker", args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	mg.Deps(Binaries)
+	return containers(false)
 }
 
 // ContainersWithPush builds container images and pushes to the registry.
 func ContainersWithPush() error {
-	mg.Deps(MkdirDist, Binaries)
+	mg.Deps(Binaries)
+	return containers(true)
+}
 
-	// I wish mage had optional args.
-	args, err := dockerBuildxArgs(true)
+func containers(withPush bool) error {
+	args, err := dockerBuildxArgs(withPush)
 	if err != nil {
 		return err
 	}
@@ -215,15 +177,12 @@ func Debs() error {
 	return nil
 }
 
-// Deb builds a .deb archive for a specific arch (required argument)
 func Deb(arch string) error {
+	mg.Deps(Binaries)
 	verStr, _, _, _, _, err := version()
 	if err != nil {
 		return err
 	}
-
-	mg.Deps(MkdirDist, func() error { return LinuxBinary(arch) })
-
 	cmd := exec.Command("go", "tool", "nfpm", "package",
 		"--config", "packaging/nfpm.yaml",
 		"--packager", "deb",
