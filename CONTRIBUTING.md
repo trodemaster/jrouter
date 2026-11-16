@@ -7,6 +7,10 @@ Choose one of the following:
 - Email me at josh.deprez@gmail.com
 - Tag me in a post on the Fediverse @DrJosh9000@cloudisland.nz
 
+## Adding documentation
+
+TODO: when I decide on the best place for docs, I will update this file.
+
 ## Reporting an issue
 
 There is no "SLA" on responses or fixes to any issues, including security
@@ -28,4 +32,5 @@ Code changes generated with "AI" tools _will never be accepted_. At best, I
 will painstakingly re-implement such changes myself, which is a big
 time-sink and I'd really rather not. In any case there will be no credit given 
 in the Git history of the repo for "AI" generated work.
-Changes must be entirely human-written in order to be accepted.
+Changes must be entirely human-written in order to be accepted, and I hold
+myself to this standard as well.
