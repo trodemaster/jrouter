@@ -109,6 +109,7 @@ github.com/gopherjs/gopherjs v1.17.2/go.mod h1:pRRIvn/QzFLrKfvEz3qUuEhtE/zLCWfre
 github.com/goreleaser/chglog v0.7.4 h1:3pnNt/XCrUcAOq+KC91Azlgp5CRv4GHo1nl8Aws7OzI=
 github.com/goreleaser/chglog v0.7.4/go.mod h1:dTVoZZagTz7hHdWaZ9OshHntKiF44HbWIHWxYJQ/h0Y=
 github.com/goreleaser/chglog v0.7.5/go.mod h1:AsCjHBx7o4NWxhmHVenasAdcVe3+KwdoC/auV1J00jY=
+github.com/goreleaser/chglog v0.7.6/go.mod h1:AsCjHBx7o4NWxhmHVenasAdcVe3+KwdoC/auV1J00jY=
 github.com/goreleaser/fileglob v1.4.1 h1:4/SXlDDzfKCorA28/S3aXd/6D8VHDZjGXGIttVSjxhU=
 github.com/goreleaser/fileglob v1.4.1/go.mod h1:1pbHx7hhmJIxNZvm6fi6WVrnP0tndq6p3ayWdLn1Yf8=
 github.com/goreleaser/nfpm/v2 v2.48.0 h1:Yvd07lX8YqDD+rtTwVqyeQiDX+7cnun/jFbZD501uB8=
