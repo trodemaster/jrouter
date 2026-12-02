@@ -23,15 +23,16 @@ import (
 	"drjosh.dev/jrouter/atalk/ddp"
 )
 
-// EtherTalkPeer holds data needed to forward packets to another router on the
-// EtherTalk network.
+// EtherTalkPeer holds data needed to forward packets via another router on a
+// local EtherTalk network. It should be used as a (comparable) value rather
+// than a pointer.
 type EtherTalkPeer struct {
 	Port     *EtherTalkPort
 	PeerAddr ddp.Addr
 }
 
 // Forward forwards a DDP packet to the next router.
-func (p *EtherTalkPeer) Forward(ctx context.Context, pkt *ddp.ExtPacket) error {
+func (p EtherTalkPeer) Forward(ctx context.Context, pkt *ddp.ExtPacket) error {
 	destEth, waitCh := p.Port.aarpMachine.lookupOrWait(p.PeerAddr)
 	if waitCh == nil {
 		// Cached address still valid
@@ -43,13 +44,13 @@ func (p *EtherTalkPeer) Forward(ctx context.Context, pkt *ddp.ExtPacket) error {
 }
 
 // RouteTargetKey returns "EtherTalkPeer|device name|peer address".
-func (p *EtherTalkPeer) RouteTargetKey() string {
+func (p EtherTalkPeer) RouteTargetKey() string {
 	return fmt.Sprintf("EtherTalkPeer|%s|%d.%d", p.Port.device, p.PeerAddr.Network, p.PeerAddr.Node)
 }
 
 // Class returns TargetClassAppleTalkPeer.
-func (p *EtherTalkPeer) Class() TargetClass { return TargetClassAppleTalkPeer }
+func (p EtherTalkPeer) Class() TargetClass { return TargetClassAppleTalkPeer }
 
-func (p *EtherTalkPeer) String() string {
+func (p EtherTalkPeer) String() string {
 	return fmt.Sprintf("%d.%d via %s", p.PeerAddr.Network, p.PeerAddr.Node, p.Port.device)
 }

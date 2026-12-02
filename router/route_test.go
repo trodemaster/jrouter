@@ -55,28 +55,28 @@ func (o *fakeObserver) sortDeleteEventSubranges() {
 
 		slices.SortFunc(o.events[i:j], func(a, b observerEvent) int {
 			return cmp.Or(
-				cmp.Compare(a.From.TargetKey, b.From.TargetKey),
+				cmp.Compare(a.From.Target.RouteTargetKey(), b.From.Target.RouteTargetKey()),
 				cmp.Compare(a.From.NetStart, b.From.NetStart),
 			)
 		})
 	}
 }
 
-func (o *fakeObserver) NetworkAdded(r Route) {
+func (o *fakeObserver) NetworkAdded(r *Route) {
 	o.events = append(o.events, observerEvent{Event: "added", To: r})
 }
 
-func (o *fakeObserver) NetworkDeleted(r Route) {
+func (o *fakeObserver) NetworkDeleted(r *Route) {
 	o.events = append(o.events, observerEvent{Event: "deleted", From: r})
 }
 
-func (o *fakeObserver) BestNetworkChanged(from, to Route) {
+func (o *fakeObserver) BestNetworkChanged(from, to *Route) {
 	o.events = append(o.events, observerEvent{Event: "changed", From: from, To: to})
 }
 
 type observerEvent struct {
 	Event    string
-	From, To Route
+	From, To *Route
 }
 
 type fakeTarget struct {
@@ -93,16 +93,16 @@ func TestRouteTable_AddObserver_RemoveObserver(t *testing.T) {
 	obs := &fakeObserver{}
 	rt.AddObserver(obs)
 
-	wantObservers := map[RouteTableObserver]struct{}{
+	wantObservers := Set[RouteTableObserver]{
 		obs: {},
 	}
-	if diff := gocmp.Diff(rt.observers, wantObservers, comparableObserver, ignoreUnexportedRoute); diff != "" {
+	if diff := gocmp.Diff(rt.observers.ToSet(), wantObservers, comparableObserver, ignoreUnexportedRoute); diff != "" {
 		t.Errorf("rt.observers diff (-got +want):\n%s", diff)
 	}
 
 	rt.RemoveObserver(obs)
-	wantObservers = map[RouteTableObserver]struct{}{}
-	if diff := gocmp.Diff(rt.observers, wantObservers, comparableObserver, ignoreUnexportedRoute); diff != "" {
+	wantObservers = Set[RouteTableObserver]{}
+	if diff := gocmp.Diff(rt.observers.ToSet(), wantObservers, comparableObserver, ignoreUnexportedRoute); diff != "" {
 		t.Errorf("rt.observers diff (-got +want):\n%s", diff)
 	}
 }
@@ -130,11 +130,11 @@ func TestRouteTable_Upsert_Insertion(t *testing.T) {
 	}
 
 	// At this point the routes are invalid (no zone names)
-	for _, want := range []Route{directRoute, aurpRoute, etRoute} {
-		for n := ddp.Network(want.NetStart); n <= want.NetEnd; n++ {
+	for _, want := range []*Route{directRoute, aurpRoute, etRoute} {
+		for n := ddp.Network(want.NetStart); n <= want.NetEnd(); n++ {
 			got := rt.Lookup(n)
-			if !got.Zero() {
-				t.Errorf("rt.Lookup(%d) = %v, want zero route", n, got)
+			if got != nil {
+				t.Errorf("rt.Lookup(%d) = %v, want nil route", n, got)
 			}
 		}
 	}
@@ -146,17 +146,13 @@ func TestRouteTable_Upsert_Insertion(t *testing.T) {
 		t.Errorf("obs.added diff (-got +want):\n%s", diff)
 	}
 
-	// Now add some zones.
-	if err := rt.AddZonesToNetwork(100, "The Twilight Zone"); err != nil {
-		t.Errorf("rt.AddZonesToRoute(direct, 100, \"The Twilight Zone\") = %v", err)
-	}
-	if err := rt.AddZonesToNetwork(200, "The Fright Zone"); err != nil {
-		t.Errorf("rt.AddZonesToRoute(peer, 200, \"The Fright Zone\") = %v", err)
-	}
+	// Now set some zones.
+	rt.SetRouteZones(directRoute, []string{"The Twilight Zone"})
+	rt.SetRouteZones(aurpRoute, []string{"The Fright Zone"})
 
 	// Now these routes have zones, Lookup should return them.
-	for _, want := range []Route{directRoute, aurpRoute} {
-		for n := ddp.Network(want.NetStart); n <= want.NetEnd; n++ {
+	for _, want := range []*Route{directRoute, aurpRoute} {
+		for n := ddp.Network(want.NetStart); n <= want.NetEnd(); n++ {
 			got := rt.Lookup(n)
 			if diff := gocmp.Diff(got, want, ignoreTimes, comparableTarget, ignoreUnexportedRoute); diff != "" {
 				t.Errorf("rt.Lookup(%d) = %v, want %v", n, got, want)
@@ -184,9 +180,7 @@ func TestRouteTable_Upsert_Updating(t *testing.T) {
 	if err != nil {
 		t.Errorf("rt.UpsertRoute(etPeer, true, 300, 301, 1) error = %v", err)
 	}
-	if err := rt.AddZonesToNetwork(300, "TimeZone"); err != nil {
-		t.Errorf("rt.AddZonesToRoute(etPeer, 300, \"TimeZone\") = %v", err)
-	}
+	rt.SetRouteZones(oldRoute, []string{"TimeZone"})
 
 	// Check that it's there
 	for _, n := range []ddp.Network{300, 301} {
@@ -230,9 +224,7 @@ func TestRouteTable_DeleteRoute(t *testing.T) {
 	if err != nil {
 		t.Errorf("rt.UpsertRoute(etPeer, true, 300, 301, 1) error = %v", err)
 	}
-	if err := rt.AddZonesToNetwork(300, "TimeZone"); err != nil {
-		t.Errorf("rt.AddZonesToRoute(etPeer, 300, \"TimeZone\") = %v", err)
-	}
+	rt.SetRouteZones(oldRoute, []string{"TimeZone"})
 
 	// Check that it's there
 	for _, n := range []ddp.Network{300, 301} {
@@ -249,8 +241,8 @@ func TestRouteTable_DeleteRoute(t *testing.T) {
 
 	for n := ddp.Network(300); n <= 301; n++ {
 		got := rt.Lookup(n)
-		if !got.Zero() {
-			t.Errorf("rt.Lookup(%d) = %v, want zero route", n, got)
+		if got != nil {
+			t.Errorf("rt.Lookup(%d) = %v, want nil route", n, got)
 		}
 	}
 
@@ -273,17 +265,13 @@ func TestRouteTable_DeleteTarget(t *testing.T) {
 	if err != nil {
 		t.Errorf("rt.UpsertRoute(etPeer, true, 300, 301, 1) error = %v", err)
 	}
-	if err := rt.AddZonesToNetwork(300, "TimeZone"); err != nil {
-		t.Errorf("rt.AddZonesToRoute(etPeer, 300, \"TimeZone\") = %v", err)
-	}
+	rt.SetRouteZones(oldRoute1, []string{"TimeZone"})
 
 	oldRoute2, err := rt.UpsertRoute(etPeer, true, 500, 501, 1)
 	if err != nil {
 		t.Errorf("rt.UpsertRoute(etPeer, true, 500, 501, 1) error = %v", err)
 	}
-	if err := rt.AddZonesToNetwork(500, "TimeZone 2"); err != nil {
-		t.Errorf("rt.AddZonesToRoute(etPeer, 500, \"TimeZone 2\") = %v", err)
-	}
+	rt.SetRouteZones(oldRoute2, []string{"TimeZone 2"})
 
 	// Check that they're both there
 	for _, n := range []ddp.Network{300, 301} {
@@ -304,8 +292,8 @@ func TestRouteTable_DeleteTarget(t *testing.T) {
 
 	for _, n := range []ddp.Network{300, 301, 500, 501} {
 		got := rt.Lookup(n)
-		if !got.Zero() {
-			t.Errorf("rt.Lookup(%d) = %v, want zero route", n, got)
+		if got != nil {
+			t.Errorf("rt.Lookup(%d) = %v, want nil route", n, got)
 		}
 	}
 

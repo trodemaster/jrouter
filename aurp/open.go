@@ -20,6 +20,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+
+	"drjosh.dev/jrouter/internal/accio"
 )
 
 // OpenReq is used to open a one-way connection between AIRs.
@@ -39,11 +41,11 @@ func (p *OpenReqPacket) String() string {
 }
 
 func (p *OpenReqPacket) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.writeTo(&p.Header)
-	a.write16(p.Version)
-	a.writeTo(p.Options)
-	return a.ret()
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&p.Header)
+	a.Write16(p.Version)
+	a.WriteTo(p.Options)
+	return a.State()
 }
 
 func parseOpenReq(p []byte) (*OpenReqPacket, error) {
@@ -84,11 +86,11 @@ func (p *OpenRspPacket) String() string {
 }
 
 func (p *OpenRspPacket) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.writeTo(&p.Header)
-	a.write16(uint16(p.RateOrErrCode))
-	a.writeTo(p.Options)
-	return a.ret()
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&p.Header)
+	a.Write16(uint16(p.RateOrErrCode))
+	a.WriteTo(p.Options)
+	return a.State()
 }
 
 func parseOpenRsp(p []byte) (*OpenRspPacket, error) {
@@ -122,13 +124,13 @@ func (ot *OptionTuple) WriteTo(w io.Writer) (int64, error) {
 		return 0, fmt.Errorf("option tuple data too long [%d > 254]", len(ot.Data))
 	}
 
-	a := acc(w)
-	a.write([]byte{
+	a := accio.NewAccWriter(w)
+	a.Write([]byte{
 		byte(len(ot.Data) + 1),
 		byte(ot.Type),
 	})
-	a.write(ot.Data)
-	return a.ret()
+	a.Write(ot.Data)
+	return a.State()
 }
 
 func parseOptionTuple(p []byte) (OptionTuple, []byte, error) {
@@ -171,12 +173,12 @@ func (o Options) WriteTo(w io.Writer) (int64, error) {
 		return 0, fmt.Errorf("too many options [%d > 255]", len(o))
 	}
 
-	a := acc(w)
-	a.write8(uint8(len(o)))
+	a := accio.NewAccWriter(w)
+	a.Write8(uint8(len(o)))
 	for _, ot := range o {
-		a.writeTo(&ot)
+		a.WriteTo(&ot)
 	}
-	return a.ret()
+	return a.State()
 }
 
 func parseOptions(p []byte) (Options, error) {

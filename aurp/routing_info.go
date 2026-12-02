@@ -22,6 +22,7 @@ import (
 	"io"
 
 	"drjosh.dev/jrouter/atalk/ddp"
+	"drjosh.dev/jrouter/internal/accio"
 )
 
 type RIReqPacket struct {
@@ -39,10 +40,10 @@ func (p *RIRspPacket) String() string {
 }
 
 func (p *RIRspPacket) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.writeTo(&p.Header)
-	a.writeTo(p.Networks)
-	return a.ret()
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&p.Header)
+	a.WriteTo(p.Networks)
+	return a.State()
 }
 
 func parseRIRsp(p []byte) (*RIRspPacket, error) {
@@ -70,10 +71,10 @@ func (p *RIUpdPacket) String() string {
 }
 
 func (p *RIUpdPacket) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.writeTo(&p.Header)
-	a.writeTo(p.Events)
-	return a.ret()
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&p.Header)
+	a.WriteTo(p.Events)
+	return a.State()
 }
 
 func parseRIUpd(p []byte) (*RIUpdPacket, error) {
@@ -89,11 +90,11 @@ func parseRIUpd(p []byte) (*RIUpdPacket, error) {
 type NetworkTuples []NetworkTuple
 
 func (n NetworkTuples) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
+	a := accio.NewAccWriter(w)
 	for _, nt := range n {
-		a.writeTo(&nt)
+		a.WriteTo(&nt)
 	}
-	return a.ret()
+	return a.State()
 }
 
 func parseNetworkTuples(p []byte) (NetworkTuples, error) {
@@ -128,18 +129,18 @@ func (nt NetworkTuple) String() string {
 }
 
 func (nt *NetworkTuple) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.write16(uint16(nt.RangeStart))
+	a := accio.NewAccWriter(w)
+	a.Write16(uint16(nt.RangeStart))
 	if !nt.Extended {
 		// non-extended tuple
-		a.write8(nt.Distance)
-		return a.ret()
+		a.Write8(nt.Distance)
+		return a.State()
 	}
 	// extended tuple
-	a.write8(nt.Distance | 0x80)
-	a.write16(uint16(nt.RangeEnd))
-	a.write8(0x00)
-	return a.ret()
+	a.Write8(nt.Distance | 0x80)
+	a.Write16(uint16(nt.RangeEnd))
+	a.Write8(0x00)
+	return a.State()
 }
 
 func parseNetworkTuple(p []byte) (NetworkTuple, []byte, error) {
@@ -169,11 +170,11 @@ func parseNetworkTuple(p []byte) (NetworkTuple, []byte, error) {
 type EventTuples []EventTuple
 
 func (e EventTuples) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
+	a := accio.NewAccWriter(w)
 	for _, et := range e {
-		a.writeTo(&et)
+		a.WriteTo(&et)
 	}
-	return a.ret()
+	return a.State()
 }
 
 func parseEventTuples(p []byte) (EventTuples, error) {
@@ -214,22 +215,22 @@ func (et EventTuple) String() string {
 }
 
 func (et *EventTuple) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.write8(uint8(et.EventCode))
+	a := accio.NewAccWriter(w)
+	a.Write8(uint8(et.EventCode))
 	if et.EventCode == EventCodeNull {
 		// null tuple
-		return a.ret()
+		return a.State()
 	}
-	a.write16(uint16(et.RangeStart))
+	a.Write16(uint16(et.RangeStart))
 	if !et.Extended {
 		// non-extended tuple
-		a.write8(et.Distance)
-		return a.ret()
+		a.Write8(et.Distance)
+		return a.State()
 	}
 	// extended tuple
-	a.write8(et.Distance | 0x80)
-	a.write16(uint16(et.RangeEnd))
-	return a.ret()
+	a.Write8(et.Distance | 0x80)
+	a.Write16(uint16(et.RangeEnd))
+	return a.State()
 }
 
 func parseEventTuple(p []byte) (EventTuple, []byte, error) {

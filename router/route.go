@@ -18,9 +18,12 @@ package router
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"drjosh.dev/jrouter/atalk/ddp"
+	"drjosh.dev/jrouter/atalk/rtmp"
+	"drjosh.dev/jrouter/aurp"
 )
 
 const (
@@ -32,48 +35,167 @@ const (
 // towards the destination, and some other data that affects whether the route
 // is used.
 type Route struct {
-	RouteKey // embeds TargetKey and NetStart
+	// Fixed fields - these do not change after creating a Route
+	RouteKey // Uniquely identifies the route, embeds Target and NetStart
 
-	Extended bool
-	NetEnd   ddp.Network
-
-	// Target provides a way to forward packets using this route
-	Target RouteTarget
-
-	Distance uint8
-	LastSeen time.Time
-
-	// reference back to the netStart network
+	// reference back to the network struct (RouteTable.byNetwork[netStart]).
 	network *network
+
+	// Mutable fields below here - so need a mutex
+	mu sync.RWMutex
+
+	// Extended vs non-extended network
+	extended bool
+
+	// netEnd is the end of the network number range (inclusive).
+	netEnd ddp.Network
+
+	// distance is measured in hops.
+	distance uint8
+
+	// lastSeen is updated every time the route is inserted, updated, or the
+	// distance changes. For routes learned via AppleTalk, it affects validity
+	// (a route not seen in a while indicate the advertising router has stopped)
+	// Routes learned via AURP only update when the route changes, so it is
+	// not used for AURP route validity.
+	lastSeen time.Time
+
+	// zones are the zone names for the network. This is stored per-route,
+	// because different route sources may have different opinions on the
+	// zone-network mapping.
+	zones Set[string]
 }
 
-// Zero reports whether the route is a zero value for Route (trivially invalid).
-func (r Route) Zero() bool {
-	return r.Target == nil || r.network == nil
+// Clone returns a shallow clone of this route. If r is nil, it returns nil.
+func (r *Route) Clone() *Route {
+	if r == nil {
+		return nil
+	}
+	return &Route{
+		RouteKey: r.RouteKey,
+		network:  r.network,
+		extended: r.extended,
+		netEnd:   r.netEnd,
+		distance: r.distance,
+		lastSeen: r.lastSeen,
+		zones:    r.zones,
+	}
 }
 
-// Valid reports whether the route is valid.
-// A valid route has a target, one or more zone names, and if it is learned from
-// an AppleTalk router, the last data update is not too old.
-func (r Route) Valid() bool {
-	if r.Zero() {
+// Extended reports whether the route is for an extended network.
+func (r *Route) Extended() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.extended
+}
+
+// NetEnd returns the end of the network number range (inclusive).
+func (r *Route) NetEnd() ddp.Network {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.netEnd
+}
+
+// Distance returns the routing distance (in hops).
+func (r *Route) Distance() uint8 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.distance
+}
+
+// LastSeen is the time the route was last added or updated. For AppleTalk
+// routes, this is usually fairly recently (within maxRouteAge). For AURP, it's
+// whenever the remote router last sent any kind of change to this route (might
+// be a long time ago).
+func (r *Route) LastSeen() time.Time {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.lastSeen
+}
+
+// ZoneCount returns the number of zones advertised via this route.
+func (r *Route) ZoneCount() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.zones.Len()
+}
+
+// RTMPNetworkTuple	returns the route info in the form of a NetworkTuple
+// suitable for RTMP.
+func (r *Route) RTMPNetworkTuple() rtmp.NetworkTuple {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return rtmp.NetworkTuple{
+		Extended:   r.extended,
+		RangeStart: r.NetStart,
+		RangeEnd:   r.netEnd,
+		Distance:   r.distance,
+	}
+}
+
+// AURPNetworkTuple	returns the route info in the form of a NetworkTuple
+// suitable for AURP. (Note: the structure is ~identical to rtmp.NetworkTuple).
+func (r *Route) AURPNetworkTuple() aurp.NetworkTuple {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return aurp.NetworkTuple{
+		Extended:   r.extended,
+		RangeStart: r.NetStart,
+		Distance:   r.distance,
+		RangeEnd:   r.netEnd,
+	}
+}
+
+// AURPEventTuple returns the route info in the form of an EventTuple with
+// the given event code.
+func (r *Route) AURPEventTuple(eventCode aurp.EventCode) aurp.EventTuple {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return aurp.EventTuple{
+		EventCode:  eventCode,
+		Extended:   r.extended,
+		RangeStart: r.NetStart,
+		Distance:   r.distance,
+		RangeEnd:   r.netEnd,
+	}
+}
+
+// Valid reports whether the route is _valid_.
+// A valid route is not nil, has some zone names associated with it, and if it
+// is learned from an AppleTalk router, the last data update is not too old.
+func (r *Route) Valid() bool {
+	if r == nil {
 		return false
 	}
-	if len(r.network.ZoneNames) == 0 {
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.zones.Len() == 0 {
 		return false
 	}
 	if r.Target.Class() == TargetClassAppleTalkPeer {
-		return time.Since(r.LastSeen) <= maxRouteAge
+		return time.Since(r.lastSeen) <= maxRouteAge
 	}
 	return true
 }
 
 // ZoneNames returns the zone names for the network associated with this route.
-func (r Route) ZoneNames() []string {
-	if r.Zero() {
-		return nil
+// This is used by the status page.
+func (r *Route) ZoneNames() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.zones.ToSlice()
+}
+
+// HasZone reports whether the route is advertising a zone. If r is nil, it
+// returns false.
+func (r *Route) HasZone(z string) bool {
+	if r == nil {
+		return false
 	}
-	return r.network.ZoneNames.ToSlice()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.zones.Contains(z)
 }
 
 // RouteTarget implementations can forward packets somewhere.
@@ -84,7 +206,7 @@ type RouteTarget interface {
 	// Class returns the target class for this target.
 	Class() TargetClass
 
-	// RouteTargetKey is used for determining if two targets are the same.
+	// RouteTargetKey is used for distinguishing targets in tests.
 	RouteTargetKey() string
 }
 

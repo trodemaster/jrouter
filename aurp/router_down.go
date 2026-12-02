@@ -20,6 +20,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+
+	"drjosh.dev/jrouter/internal/accio"
 )
 
 type RDPacket struct {
@@ -36,10 +38,10 @@ func (p *RDPacket) String() string {
 }
 
 func (p *RDPacket) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.writeTo(&p.Header)
-	a.write16(uint16(p.ErrorCode))
-	return a.ret()
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&p.Header)
+	a.Write16(uint16(p.ErrorCode))
+	return a.State()
 }
 
 func parseRD(p []byte) (*RDPacket, error) {

@@ -51,7 +51,7 @@ func (port *EtherTalkPort) handleZIPZIP(ctx context.Context, ddpIn *ddp.ExtPacke
 		return port.handleZIPQuery(ctx, ddpIn, zipIn)
 
 	case *zip.ReplyPacket:
-		return port.handleZIPReply(zipIn)
+		return port.handleZIPReply(ddpIn, zipIn)
 
 	case *zip.GetNetInfoPacket:
 		return port.handleZIPGetNetInfo(ctx, ddpIn, zipIn)
@@ -63,7 +63,7 @@ func (port *EtherTalkPort) handleZIPZIP(ctx context.Context, ddpIn *ddp.ExtPacke
 
 func (port *EtherTalkPort) handleZIPQuery(ctx context.Context, ddpIn *ddp.ExtPacket, zipIn *zip.QueryPacket) error {
 	port.logger.Debug("ZIP: Got Query for networks", "networks", zipIn.Networks)
-	networks := port.router.RouteTable.ZonesForNetworks(zipIn.Networks)
+	zoneInfo := port.router.RouteTable.ZonesForNetworks(zipIn.Networks)
 
 	sendReply := func(resp *zip.ReplyPacket) error {
 		respRaw, err := resp.Marshal()
@@ -96,7 +96,7 @@ func (port *EtherTalkPort) handleZIPQuery(ctx context.Context, ddpIn *ddp.ExtPac
 	// packet, with each zone name in that list preceded by the first
 	// network number in the range of the requested network."
 	size := 2
-	for _, zl := range networks {
+	for _, zl := range zoneInfo {
 		for _, z := range zl {
 			size += 3 + len(z) // Network number, length byte, string
 		}
@@ -104,37 +104,46 @@ func (port *EtherTalkPort) handleZIPQuery(ctx context.Context, ddpIn *ddp.ExtPac
 
 	if size <= ddp.MaxDataSize {
 		// Send one non-extended reply packet with all the data
-		port.logger.Debug("ZIP: Replying with non-extended Reply", "networks", networks)
+		port.logger.Debug("ZIP: Replying with non-extended Reply", "zoneInfo", zoneInfo)
+		var tuples []zip.ZoneTuple
+		for n, zs := range zoneInfo {
+			for _, z := range zs {
+				tuples = append(tuples, zip.ZoneTuple{
+					Network: n,
+					Name:    z,
+				})
+			}
+		}
 		return sendReply(&zip.ReplyPacket{
 			Extended: false,
 			// "Replies contain the number of zones lists indicated in
 			// the Reply header."
-			NetworkCount: uint8(len(networks)),
-			Networks:     networks,
+			Count:  uint8(len(zoneInfo)),
+			Tuples: tuples,
 		})
 	}
 
-	// Send Extended Reply packets, 1 or more for each network
+	// Send Extended Reply packets, 1 or more for each network.
 	//
 	// "Extended Replies can contain only one zones list."
-	for nn, zl := range networks {
+	for nn, zl := range zoneInfo {
 		rem := zl // rem: remaining zone names to send for this network
 		for len(rem) > 0 {
 			size := 2
-			var chunk []string // chunk: zone names to send now
+			var tuples []zip.ZoneTuple
 			for _, z := range rem {
 				size += 3 + len(z)
 				if size > ddp.MaxDataSize {
 					break
 				}
-				chunk = append(chunk, z)
+				tuples = append(tuples, zip.ZoneTuple{
+					Network: nn,
+					Name:    z,
+				})
 			}
-			rem = rem[len(chunk):]
+			rem = rem[len(tuples):]
 
-			nets := map[ddp.Network][]string{
-				nn: chunk,
-			}
-			port.logger.Debug("ZIP: Replying with Extended Reply", "networks", nets)
+			port.logger.Debug("ZIP: Replying with Extended Reply", "tuples", tuples)
 			err := sendReply(&zip.ReplyPacket{
 				Extended: true,
 				// "The network count in the header indicates, not the
@@ -142,8 +151,8 @@ func (port *EtherTalkPort) handleZIPQuery(ctx context.Context, ddpIn *ddp.ExtPac
 				// of zone names in the entire zones list for the
 				// requested network, which may span more than one
 				// packet."
-				NetworkCount: uint8(len(zl)),
-				Networks:     nets,
+				Count:  uint8(len(zl)),
+				Tuples: tuples,
 			})
 			if err != nil {
 				return err
@@ -153,15 +162,41 @@ func (port *EtherTalkPort) handleZIPQuery(ctx context.Context, ddpIn *ddp.ExtPac
 	return nil
 }
 
-func (port *EtherTalkPort) handleZIPReply(zipIn *zip.ReplyPacket) error {
-	port.logger.Debug("ZIP: Got Reply", "networks", zipIn.Networks)
+func (port *EtherTalkPort) handleZIPReply(ddpIn *ddp.ExtPacket, zipIn *zip.ReplyPacket) error {
+	port.logger.Debug("ZIP: Got Reply", "extended", zipIn.Extended, "count", zipIn.Count, "tuples", zipIn.Tuples)
+	peer := EtherTalkPeer{
+		Port:     port,
+		PeerAddr: ddp.Addr{Network: ddpIn.SrcNet, Node: ddpIn.SrcNode},
+	}
+
+	// Obtain an accumulator for the zone information.
+	acc, _ := port.ziAccumulators.LoadOrStore(peer.PeerAddr, NewZIAccumulator(int(zipIn.Count)))
+	for _, zt := range zipIn.Tuples {
+		acc.Add(zt.Network, zt.Name)
+	}
+
+	// If it's a non-extended reply, we can assume the zone lists are complete,
+	// or at least ready for processing:
+	// "Replies (but not Extended Replies) can contain any number of zones
+	// lists, as long as the zones list for each network is entirely contained
+	// in the Reply packet."
+	//
+	// OTOH if it's an extended packet, we need a complete collection first.
+	if zipIn.Extended && !acc.Done() {
+		return nil
+	}
 
 	// Integrate new zone information into route table.
-	for n, zs := range zipIn.Networks {
-		if err := port.router.RouteTable.AddZonesToNetwork(n, zs...); err != nil {
-			return err
+	for n, zs := range acc.All {
+		route := port.router.RouteTable.LookupByKey(peer, n)
+		if route == nil {
+
 		}
+		port.router.RouteTable.SetRouteZones(route, zs)
 	}
+
+	// We're done with the accumulator
+	port.ziAccumulators.Store(peer.PeerAddr, nil)
 	return nil
 }
 
@@ -183,7 +218,7 @@ func (port *EtherTalkPort) handleZIPGetNetInfo(ctx context.Context, ddpIn *ddp.E
 	resp := &zip.GetNetInfoReplyPacket{
 		ZoneInvalid:   !zoneValid,
 		UseBroadcast:  false,
-		OnlyOneZone:   len(port.availableZones) == 1,
+		OnlyOneZone:   port.availableZones.Len() == 1,
 		NetStart:      port.netStart,
 		NetEnd:        port.netEnd,
 		ZoneName:      zipIn.ZoneName, // has to match request

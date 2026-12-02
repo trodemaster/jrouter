@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+
+	"drjosh.dev/jrouter/internal/accio"
 )
 
 // DomainHeader represents the header used to encapsulate both AppleTalk data
@@ -55,13 +57,13 @@ func (pt PacketType) String() string {
 
 // WriteTo writes the encoded form of the domain header to w.
 func (dh *DomainHeader) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.writeTo(dh.DestinationDI)
-	a.writeTo(dh.SourceDI)
-	a.write16(dh.Version)
-	a.write16(dh.Reserved)
-	a.write16(uint16(dh.PacketType))
-	return a.ret()
+	a := accio.NewAccWriter(w)
+	a.WriteTo(dh.DestinationDI)
+	a.WriteTo(dh.SourceDI)
+	a.Write16(dh.Version)
+	a.Write16(dh.Reserved)
+	a.Write16(uint16(dh.PacketType))
+	return a.State()
 }
 
 // GetDomainHeader returns itself. This is here to make it easy to get the
@@ -129,14 +131,14 @@ func (i IPDomainIdentifier) WriteTo(w io.Writer) (int64, error) {
 		return 0, fmt.Errorf("need v4 IP address, got %v", i)
 	}
 
-	a := acc(w)
-	a.write([]byte{
+	a := accio.NewAccWriter(w)
+	a.Write([]byte{
 		0x07,       // byte 1: length of the DI, in bytes
 		0x01,       // byte 2: authority: 1 = IP address
 		0x00, 0x00, // bytes 3, 4: distinguisher: reserved)
 	})
-	a.write(v4) // bytes 5-8: IP address
-	return a.ret()
+	a.Write(v4) // bytes 5-8: IP address
+	return a.State()
 }
 
 // Authority represents the different possible authorities ("types") for domain

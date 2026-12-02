@@ -103,7 +103,7 @@ func (port *EtherTalkPort) HandleRTMP(ctx context.Context, ddpIn *ddp.ExtPacket)
 		if err != nil {
 			return fmt.Errorf("unmarshal RTMP Data packet: %w", err)
 		}
-		peer := &EtherTalkPeer{
+		peer := EtherTalkPeer{
 			Port:     port,
 			PeerAddr: dataPkt.RouterAddr,
 		}
@@ -120,7 +120,10 @@ func (port *EtherTalkPort) HandleRTMP(ctx context.Context, ddpIn *ddp.ExtPacket)
 			if err != nil {
 				return fmt.Errorf("upsert EtherTalk route: %v", err)
 			}
-			if len(port.router.RouteTable.byNetwork[nt.RangeStart].ZoneNames) == 0 {
+			// if len(port.router.RouteTable.byNetwork[nt.RangeStart].ZoneNames) == 0 {
+			// 	noZones = append(noZones, route.NetStart)
+			// }
+			if route.ZoneCount() == 0 {
 				noZones = append(noZones, route.NetStart)
 			}
 		}
@@ -220,25 +223,20 @@ func (port *EtherTalkPort) broadcastRTMPData() error {
 func (port *EtherTalkPort) rtmpDataPackets(splitHorizon bool) []*rtmp.DataPacket {
 	// Build up a slice of routing tuples.
 	var tuples []rtmp.NetworkTuple
-	for r := range port.router.RouteTable.ValidRoutes {
-		if r.Target.RouteTargetKey() == port.RouteTargetKey() {
+	for r := range port.router.RouteTable.BestRoutes {
+		if r.Target == port {
 			// If the route is actually a direct connection to this port,
 			// don't include it.
 			// (It's manually set as the first tuple anyway.)
 			continue
 		}
-		etPeer, _ := r.Target.(*EtherTalkPeer)
-		if splitHorizon && etPeer != nil && etPeer.Port == port {
+		etPeer, _ := r.Target.(EtherTalkPeer)
+		if splitHorizon && etPeer.Port == port {
 			// If the route is through a peer accessible on this port, don't
 			// include it.
 			continue
 		}
-		tuples = append(tuples, rtmp.NetworkTuple{
-			Extended:   r.Extended,
-			RangeStart: r.NetStart,
-			RangeEnd:   r.NetEnd,
-			Distance:   r.Distance,
-		})
+		tuples = append(tuples, r.RTMPNetworkTuple())
 	}
 	// "The first tuple in RTMP Data packets sent on extended
 	// networks ... indicates the network number range assigned

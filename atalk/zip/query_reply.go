@@ -65,49 +65,62 @@ func UnmarshalQueryPacket(data []byte) (*QueryPacket, error) {
 
 type ReplyPacket struct {
 	// Function = 2 or 8
-	Extended     bool
-	NetworkCount uint8
-	// "Replies contain the number of zones lists indicated in the Reply header"
-	// and
-	// "Extended Replies can contain only one zones list. ...
-	// (the network numbers in each pair will all be the same in an Extended
-	// Reply). The network count in the header indicates, not the number of zone
-	// names in the packet, but the number of zone names in the entire zones
-	// list for the requested network, which may span more than one packet."
-	// and
-	// "Note: Extended ZIP Replies may also be used for responding to ZIP
-	// queries with zones lists that all fit in one Reply packet. In this case,
-	// the network count will be equal to the number of zone names in the
-	// packet"
-	Networks map[ddp.Network][]string
+	Extended bool
+	// Count is "Network count" in the packet diagram, but I've called it Count
+	// because the meaning of it depends on whether the packet is Non-Extended
+	// or Extended.
+	// Non-Extended packets contain 1 or more Zone Lists, and Count is the
+	// number of Zone Lists. There is 1 Zone List per network. So in this case
+	// it is a "network count".
+	// An Extended reply packets contains (part of) 1 zone list, and Count is
+	// "the number of zone names in the entire zones list for the requested
+	// network, which may span more than one packet." This is how we can tell
+	// whether or not we have *all* the zone names for a network.
+	Count  uint8
+	Tuples []ZoneTuple
+}
+
+type ZoneTuple struct {
+	Network ddp.Network
+	Name    string // Pascal
 }
 
 func (p *ReplyPacket) Marshal() ([]byte, error) {
-	if len(p.Networks) > 255 {
-		return nil, fmt.Errorf("too many networks [%d > 255]", len(p.Networks))
+	nets := make(map[ddp.Network]struct{})
+	for _, zt := range p.Tuples {
+		nets[zt.Network] = struct{}{}
 	}
-	if len(p.Networks) > 1 && p.Extended {
-		return nil, fmt.Errorf("extended reply can only contain 1 network")
+	if len(nets) == 0 {
+		return nil, fmt.Errorf("reply packet is empty")
 	}
+	if p.Extended {
+		if len(nets) != 1 {
+			return nil, fmt.Errorf("extended reply must contain exactly 1 network [%d != 1]", len(nets))
+		}
+	} else {
+		if len(nets) > 255 {
+			return nil, fmt.Errorf("non-extended reply contains too many networks [%d > 255]", len(nets))
+		}
+		if len(nets) != int(p.Count) {
+			return nil, fmt.Errorf("non-extended reply network count inconsistent with distinct networks in tuples [%d != %d]", len(nets), p.Count)
+		}
+	}
+
 	b := bytes.NewBuffer(nil)
 	if p.Extended {
 		b.WriteByte(FunctionExtendedReply)
 	} else {
 		b.WriteByte(FunctionReply)
 	}
-	b.WriteByte(p.NetworkCount)
-	for n, zs := range p.Networks {
-		if p.Extended && len(zs) > 255 {
-			return nil, fmt.Errorf("too many zone names [%d > 255]", len(zs))
+	// NB: Count cannot be deduced from len(p.Tuples) at this layer.
+	b.WriteByte(p.Count)
+	for _, t := range p.Tuples {
+		if len(t.Name) > 32 {
+			return nil, fmt.Errorf("len(%q) > 32", t.Name)
 		}
-		for _, z := range zs {
-			if len(z) > 32 {
-				return nil, fmt.Errorf("len(%q) > 32", z)
-			}
-			write16(b, n)
-			b.WriteByte(byte(len(z)))
-			b.WriteString(z)
-		}
+		write16(b, t.Network)
+		b.WriteByte(byte(len(t.Name)))
+		b.WriteString(t.Name)
 	}
 	return b.Bytes(), nil
 }
@@ -121,13 +134,12 @@ func UnmarshalReplyPacket(data []byte) (*ReplyPacket, error) {
 	}
 	p := &ReplyPacket{
 		Extended: data[0] == FunctionExtendedReply,
-		Networks: make(map[ddp.Network][]string),
+		Count:    data[1],
 	}
-	// "network count" is kinda irrelevant for unmarshalling?
 	data = data[2:]
 	for len(data) > 0 {
 		if len(data) < 3 {
-			return nil, fmt.Errorf("insufficinet remaining input length %d for zone tuple", len(data))
+			return nil, fmt.Errorf("insufficient remaining input length %d for zone tuple", len(data))
 		}
 		network := ddp.Network(binary.BigEndian.Uint16(data[:2]))
 		slen := data[2]
@@ -135,7 +147,10 @@ func UnmarshalReplyPacket(data []byte) (*ReplyPacket, error) {
 		if len(data) < int(slen) {
 			return nil, fmt.Errorf("insufficient remaining input length %d for length-%d prefixed string", len(data), slen)
 		}
-		p.Networks[network] = append(p.Networks[network], string(data[:slen]))
+		p.Tuples = append(p.Tuples, ZoneTuple{
+			Network: network,
+			Name:    string(data[:slen]),
+		})
 		data = data[slen:]
 	}
 	return p, nil

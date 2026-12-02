@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 
 	"drjosh.dev/jrouter/atalk/ddp"
+	"drjosh.dev/jrouter/internal/accio"
 )
 
 // TrHeader represent an AURP-Tr packet header. It includes the domain header.
@@ -48,11 +49,11 @@ func (th *TrHeader) String() string {
 // WriteTo writes the encoded form of the header to w, including the domain
 // header.
 func (th *TrHeader) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.writeTo(&th.DomainHeader)
-	a.write16(th.ConnectionID)
-	a.write16(th.Sequence)
-	return a.ret()
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&th.DomainHeader)
+	a.Write16(th.ConnectionID)
+	a.Write16(th.Sequence)
+	return a.State()
 }
 
 func parseTrHeader(p []byte) (TrHeader, []byte, error) {
@@ -226,24 +227,20 @@ func (tr *Transport) NewAppleTalkPacket(data []byte) *AppleTalkPacket {
 // all SUI flags and uses version 1.
 func (tr *Transport) NewOpenReqPacket(opts Options) *OpenReqPacket {
 	return &OpenReqPacket{
-		Header: Header{
-			TrHeader:    tr.transaction(tr.LocalConnID()),
-			CommandCode: CmdCodeOpenReq,
-			Flags:       RoutingFlagAllSUI,
-		},
-		Version: 1,
-		Options: opts,
+		TrHeader:    tr.transaction(tr.LocalConnID()),
+		CommandCode: CmdCodeOpenReq,
+		Flags:       RoutingFlagAllSUI,
+		Version:     1,
+		Options:     opts,
 	}
 }
 
 // NewOpenRspPacket returns a new Open-Rsp packet structure.
 func (tr *Transport) NewOpenRspPacket(envFlags RoutingFlag, rateOrErr int16, opts Options) *OpenRspPacket {
 	return &OpenRspPacket{
-		Header: Header{
-			TrHeader:    tr.transaction(tr.RemoteConnID()),
-			CommandCode: CmdCodeOpenRsp,
-			Flags:       envFlags,
-		},
+		TrHeader:      tr.transaction(tr.RemoteConnID()),
+		CommandCode:   CmdCodeOpenRsp,
+		Flags:         envFlags,
 		RateOrErrCode: rateOrErr,
 		Options:       opts,
 	}
@@ -253,46 +250,38 @@ func (tr *Transport) NewOpenRspPacket(envFlags RoutingFlag, rateOrErr int16, opt
 // SUI flags.
 func (tr *Transport) NewRIReqPacket() *RIReqPacket {
 	return &RIReqPacket{
-		Header: Header{
-			TrHeader:    tr.transaction(tr.LocalConnID()),
-			CommandCode: CmdCodeRIReq,
-			Flags:       RoutingFlagAllSUI,
-		},
+		TrHeader:    tr.transaction(tr.LocalConnID()),
+		CommandCode: CmdCodeRIReq,
+		Flags:       RoutingFlagAllSUI,
 	}
 }
 
 // NewRIRspPacket returs a new RI-Rsp packet structure.
 func (tr *Transport) NewRIRspPacket(last RoutingFlag, nets NetworkTuples) *RIRspPacket {
 	return &RIRspPacket{
-		Header: Header{
-			TrHeader:    tr.sequenced(tr.RemoteConnID(), tr.LocalSeq()),
-			CommandCode: CmdCodeRIRsp,
-			Flags:       last,
-		},
-		Networks: nets,
+		TrHeader:    tr.sequenced(tr.RemoteConnID(), tr.LocalSeq()),
+		CommandCode: CmdCodeRIRsp,
+		Flags:       last,
+		Networks:    nets,
 	}
 }
 
 // NewRIAckPacket returns a new RI-Ack packet structure.
 func (tr *Transport) NewRIAckPacket(connID, seq uint16, szi RoutingFlag) *RIAckPacket {
 	return &RIAckPacket{
-		Header: Header{
-			TrHeader:    tr.sequenced(connID, seq),
-			CommandCode: CmdCodeRIAck,
-			Flags:       szi,
-		},
+		TrHeader:    tr.sequenced(connID, seq),
+		CommandCode: CmdCodeRIAck,
+		Flags:       szi,
 	}
 }
 
 // NewRIUpdPacket returns a new RI-Upd packet structure.
 func (tr *Transport) NewRIUpdPacket(events EventTuples) *RIUpdPacket {
 	return &RIUpdPacket{
-		Header: Header{
-			TrHeader:    tr.sequenced(tr.RemoteConnID(), tr.LocalSeq()),
-			CommandCode: CmdCodeRIUpd,
-			Flags:       0,
-		},
-		Events: events,
+		TrHeader:    tr.sequenced(tr.RemoteConnID(), tr.LocalSeq()),
+		CommandCode: CmdCodeRIUpd,
+		Flags:       0,
+		Events:      events,
 	}
 }
 
@@ -307,38 +296,37 @@ func (tr *Transport) NewZIRspPacket(zoneLists map[ddp.Network][]string) *ZIRspPa
 		subcode = SubcodeZoneInfoExt
 	}
 
-	// Translate from network->zones map into zone tuples
-	var zones ZoneTuples
+	// Translate from network->tuples map into zone tuples
+	var tuples ZoneTuples
 	for nn, zl := range zoneLists {
 		for _, z := range zl {
-			zones = append(zones, ZoneTuple{
+			tuples = append(tuples, ZoneTuple{
 				Network: nn,
 				Name:    z,
 			})
 		}
 	}
 
+	// TODO: split into multiple packets based on size...
+
 	return &ZIRspPacket{
-		Header: Header{
-			TrHeader:    tr.transaction(tr.RemoteConnID()),
-			CommandCode: CmdCodeZoneRsp,
-			Flags:       0,
-		},
-		Subcode: subcode,
-		Zones:   zones,
+		TrHeader:    tr.transaction(tr.RemoteConnID()),
+		CommandCode: CmdCodeZoneRsp,
+		Flags:       0,
+		Subcode:     subcode,
+		Count:       uint16(len(tuples)),
+		Tuples:      tuples,
 	}
 }
 
 // NewGDZLReqPacket returns a new GDZL-Req packet structure.
 func (tr *Transport) NewGDZLReqPacket(startIdx uint16) *GDZLReqPacket {
 	return &GDZLReqPacket{
-		Header: Header{
-			TrHeader:    tr.transaction(tr.LocalConnID()),
-			CommandCode: CmdCodeZoneReq,
-			Flags:       0,
-		},
-		Subcode:    SubcodeGetDomainZoneList,
-		StartIndex: startIdx,
+		TrHeader:    tr.transaction(tr.LocalConnID()),
+		CommandCode: CmdCodeZoneReq,
+		Flags:       0,
+		Subcode:     SubcodeGetDomainZoneList,
+		StartIndex:  startIdx,
 	}
 }
 
@@ -346,14 +334,12 @@ func (tr *Transport) NewGDZLReqPacket(startIdx uint16) *GDZLReqPacket {
 // not supported, startIdx should be set to -1.
 func (tr *Transport) NewGDZLRspPacket(startIdx int16, zoneNames []string) *GDZLRspPacket {
 	return &GDZLRspPacket{
-		Header: Header{
-			TrHeader:    tr.transaction(tr.RemoteConnID()),
-			CommandCode: CmdCodeZoneReq,
-			Flags:       0,
-		},
-		Subcode:    SubcodeGetDomainZoneList,
-		StartIndex: startIdx,
-		ZoneNames:  zoneNames,
+		TrHeader:    tr.transaction(tr.RemoteConnID()),
+		CommandCode: CmdCodeZoneReq,
+		Flags:       0,
+		Subcode:     SubcodeGetDomainZoneList,
+		StartIndex:  startIdx,
+		ZoneNames:   zoneNames,
 	}
 }
 
@@ -361,24 +347,20 @@ func (tr *Transport) NewGDZLRspPacket(startIdx int16, zoneNames []string) *GDZLR
 // given zone name.
 func (tr *Transport) NewGZNReqPacket(zoneName string) *GZNReqPacket {
 	return &GZNReqPacket{
-		Header: Header{
-			TrHeader:    tr.transaction(tr.LocalConnID()),
-			CommandCode: CmdCodeZoneReq,
-			Flags:       0,
-		},
-		Subcode:  SubcodeGetZonesNet,
-		ZoneName: zoneName,
+		TrHeader:    tr.transaction(tr.LocalConnID()),
+		CommandCode: CmdCodeZoneReq,
+		Flags:       0,
+		Subcode:     SubcodeGetZonesNet,
+		ZoneName:    zoneName,
 	}
 }
 
 // NewGZNRspPacket returns a new GZN-Rsp packet structure.
 func (tr *Transport) NewGZNRspPacket(zoneName string, notSupported bool, nets NetworkTuples) *GZNRspPacket {
 	return &GZNRspPacket{
-		Header: Header{
-			TrHeader:    tr.transaction(tr.RemoteConnID()),
-			CommandCode: CmdCodeZoneReq,
-			Flags:       0,
-		},
+		TrHeader:     tr.transaction(tr.RemoteConnID()),
+		CommandCode:  CmdCodeZoneReq,
+		Flags:        0,
 		Subcode:      SubcodeGetZonesNet,
 		ZoneName:     zoneName,
 		NotSupported: notSupported,
@@ -389,33 +371,27 @@ func (tr *Transport) NewGZNRspPacket(zoneName string, notSupported bool, nets Ne
 // NewRDPacket returns a new RD packet structure.
 func (tr *Transport) NewRDPacket(errCode ErrorCode) *RDPacket {
 	return &RDPacket{
-		Header: Header{
-			TrHeader:    tr.transaction(tr.LocalConnID()),
-			CommandCode: CmdCodeRD,
-			Flags:       0,
-		},
-		ErrorCode: errCode,
+		TrHeader:    tr.transaction(tr.LocalConnID()),
+		CommandCode: CmdCodeRD,
+		Flags:       0,
+		ErrorCode:   errCode,
 	}
 }
 
 // NewTicklePacket returns a new Tickle packet structure.
 func (tr *Transport) NewTicklePacket() *TicklePacket {
 	return &TicklePacket{
-		Header: Header{
-			TrHeader:    tr.transaction(tr.LocalConnID()),
-			CommandCode: CmdCodeTickle,
-			Flags:       0,
-		},
+		TrHeader:    tr.transaction(tr.LocalConnID()),
+		CommandCode: CmdCodeTickle,
+		Flags:       0,
 	}
 }
 
 // NewTickleAckPacket returns a new Tickle-Ack packet.
 func (tr *Transport) NewTickleAckPacket() *TickleAckPacket {
 	return &TickleAckPacket{
-		Header: Header{
-			TrHeader:    tr.transaction(tr.RemoteConnID()),
-			CommandCode: CmdCodeTickleAck,
-			Flags:       0,
-		},
+		TrHeader:    tr.transaction(tr.RemoteConnID()),
+		CommandCode: CmdCodeTickleAck,
+		Flags:       0,
 	}
 }
