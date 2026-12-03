@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"drjosh.dev/jrouter/atalk/ddp"
+	"drjosh.dev/jrouter/internal/accio"
 )
 
 // Subcode is used to distinguish types of zone request/response.
@@ -63,13 +64,13 @@ func (p *ZIReqPacket) String() string {
 }
 
 func (p *ZIReqPacket) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.writeTo(&p.Header)
-	a.write16(uint16(p.Subcode))
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&p.Header)
+	a.Write16(uint16(p.Subcode))
 	for _, n := range p.Networks {
-		a.write16(uint16(n))
+		a.Write16(uint16(n))
 	}
-	return a.ret()
+	return a.State()
 }
 
 func parseZIReqPacket(p []byte) (*ZIReqPacket, error) {
@@ -101,7 +102,13 @@ func parseZIReqPacket(p []byte) (*ZIReqPacket, error) {
 type ZIRspPacket struct {
 	Header
 	Subcode
-	Zones ZoneTuples
+	// Like ZIP Reply, Count varies depending whether the packet is Non-Extended
+	// or Extended, but NOTE that it is SUBTLY DIFFERENT to ZIP Reply.
+	// Non-Extended: "the number of tuples contained in the packet"
+	// Extended: "the total number of tuples in the zone list for the network
+	// or networks for which the corresponding ZI-Req requested zone information"
+	Count  uint16
+	Tuples ZoneTuples
 }
 
 func (p *ZIRspPacket) String() string {
@@ -116,26 +123,34 @@ func (p *ZIRspPacket) String() string {
 	return fmt.Sprintf("%s\nsubcode=%d,%s\nzones:\n%s",
 		&p.Header,
 		p.Subcode, subcode,
-		joinStringers(p.Zones, "\n"),
+		joinStringers(p.Tuples, "\n"),
 	)
 }
 
 func (p *ZIRspPacket) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.writeTo(&p.Header)
-	a.write16(uint16(p.Subcode))
-	a.writeTo(p.Zones)
-	return a.ret()
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&p.Header)
+	a.Write16(uint16(p.Subcode))
+	a.Write16(p.Count)
+	a.WriteTo(p.Tuples)
+	return a.State()
 }
 
 func parseZIRspPacket(p []byte) (*ZIRspPacket, error) {
+	if len(p) < 2 {
+		return nil, fmt.Errorf("insufficient input length %d for ZI-Rsp", len(p))
+	}
+	count := binary.BigEndian.Uint16(p[:2])
+	p = p[2:]
+
 	zs, err := parseZoneTuples(p)
 	if err != nil {
 		return nil, err
 	}
 	return &ZIRspPacket{
 		// Subcode needs to be provided by layer above
-		Zones: zs,
+		Count:  count,
+		Tuples: zs,
 	}, nil
 }
 
@@ -157,11 +172,11 @@ func (p *GDZLReqPacket) String() string {
 }
 
 func (p *GDZLReqPacket) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.writeTo(&p.Header)
-	a.write16(uint16(p.Subcode))
-	a.write16(p.StartIndex)
-	return a.ret()
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&p.Header)
+	a.Write16(uint16(p.Subcode))
+	a.Write16(p.StartIndex)
+	return a.State()
 }
 
 func parseGDZLReqPacket(p []byte) (*GDZLReqPacket, error) {
@@ -203,12 +218,12 @@ func (p *GDZLRspPacket) WriteTo(w io.Writer) (int64, error) {
 		}
 	}
 
-	a := acc(w)
-	a.writeTo(&p.Header)
-	a.write16(uint16(p.Subcode))
-	a.write16(uint16(p.StartIndex))
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&p.Header)
+	a.Write16(uint16(p.Subcode))
+	a.Write16(uint16(p.StartIndex))
 	if p.StartIndex == -1 {
-		return a.ret()
+		return a.State()
 	}
 	for _, zn := range p.ZoneNames {
 		// The spec is not clear what format these take, and Apple's example
@@ -217,10 +232,9 @@ func (p *GDZLRspPacket) WriteTo(w io.Writer) (int64, error) {
 		// I'm guessing they're Pascal-style (length-prefixed) since that's used
 		// in the ZI-Rsp long tuples as well as throughout all the ancient Mac
 		// code.
-		a.write8(uint8(len(zn)))
-		a.write([]byte(zn))
+		a.WritePString(zn)
 	}
-	return a.ret()
+	return a.State()
 }
 
 func parseGDZLRspPacket(p []byte) (*GDZLRspPacket, error) {
@@ -271,12 +285,11 @@ func (p *GZNReqPacket) WriteTo(w io.Writer) (int64, error) {
 		return 0, fmt.Errorf("zone name %q too long", p.ZoneName)
 	}
 
-	a := acc(w)
-	a.writeTo(&p.Header)
-	a.write16(uint16(p.Subcode))
-	a.write8(uint8(len(p.ZoneName)))
-	a.write([]byte(p.ZoneName))
-	return a.ret()
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&p.Header)
+	a.Write16(uint16(p.Subcode))
+	a.WritePString(p.ZoneName)
+	return a.State()
 }
 
 func parseGZNReqPacket(p []byte) (*GZNReqPacket, error) {
@@ -318,16 +331,16 @@ func (p *GZNRspPacket) WriteTo(w io.Writer) (int64, error) {
 		return 0, fmt.Errorf("zone name %q too long", p.ZoneName)
 	}
 
-	a := acc(w)
-	a.writeTo(&p.Header)
-	a.write16(uint16(p.Subcode))
-	a.write8(uint8(len(p.ZoneName)))
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&p.Header)
+	a.Write16(uint16(p.Subcode))
+	a.Write8(uint8(len(p.ZoneName)))
 	if p.NotSupported {
-		a.write16(0xffff) // -1
-		return a.ret()
+		a.Write16(0xffff) // -1
+		return a.State()
 	}
-	a.writeTo(p.Networks)
-	return a.ret()
+	a.WriteTo(p.Networks)
+	return a.State()
 }
 
 func parseGZNRspPacket(p []byte) (*GZNRspPacket, error) {
@@ -383,50 +396,46 @@ func (zs ZoneTuples) WriteTo(w io.Writer) (int64, error) {
 		}
 	}
 
-	a := acc(w)
-	a.write16(uint16(len(zs)))
+	a := accio.NewAccWriter(w)
 	offsets := make(map[string]uint16)
 
 	for _, zt := range zs {
-		a.write16(uint16(zt.Network))
+		a.Write16(uint16(zt.Network))
 
 		if offset, wrote := offsets[zt.Name]; wrote {
-			// Optimised tuple
-			a.write16(0x8000 | offset)
+			// Write an optimised tuple
+			a.Write16(0x8000 | offset)
 			continue
 		}
-		// Long tuple
-		offsets[zt.Name] = uint16(a.n - 4) // 4 = sizeof(zone count) + sizeof(first network number)
-		a.write8(uint8(len(zt.Name)))
-		a.write([]byte(zt.Name))
+		// Long tuple, recording the position for future optimised tuples
+		pos, err := a.State()
+		if err != nil {
+			return pos, err
+		}
+		offsets[zt.Name] = uint16(pos - 4) // 4 = sizeof(count) + sizeof(network number)
+		a.WritePString(zt.Name)
 	}
 
-	return a.ret()
+	return a.State()
 }
 
+// parseZoneTuples parses zone tuples until the input is exhausted.
 func parseZoneTuples(p []byte) (ZoneTuples, error) {
-	if len(p) < 2 {
-		return nil, fmt.Errorf("insufficient input length %d for zone tuples", len(p))
-	}
-	count := binary.BigEndian.Uint16(p[:2])
-	p = p[2:]
-
-	if len(p) < int(3*count) {
-		return nil, fmt.Errorf("insufficient remaining input length %d for %d zone tuples", len(p), count)
-	}
-
-	zs := make(ZoneTuples, 0, count)
-	var fromFirst []byte
-	for range count {
-		if len(p) < 3 {
+	var zs ZoneTuples
+	var fromFirst []byte // the input p, but starting at the length prefix of the first string
+	for len(p) > 0 {
+		if len(p) < 3 { // need a network number and a string length
 			return nil, fmt.Errorf("insufficient remaining input length %d for another zone tuple", len(p))
 		}
 		var zt ZoneTuple
 		zt.Network = ddp.Network(binary.BigEndian.Uint16(p[:2]))
 		p = p[2:]
+		// The next thing to read is either 1 byte or 2 bytes, depending on the
+		// most significant bit...
 		if nameLen := p[0]; nameLen&0x80 == 0 {
-			// Long tuple
+			// Long tuple - this is a regular Pascal (length-prefixed) string
 			if fromFirst == nil {
+				// This is the first such string, save the current state of p
 				fromFirst = p
 			}
 			p = p[1:]
@@ -436,7 +445,10 @@ func parseZoneTuples(p []byte) (ZoneTuples, error) {
 			zt.Name = string(p[:nameLen])
 			p = p[nameLen:]
 		} else {
-			// Optimised tuple
+			// Optimised tuple - the remaining 15 bits are
+			// "an offset from the length byte of the first zone name in the
+			// packet’s data field to the actual location of the zone name
+			// length and the zone name"
 			if len(p) < 2 {
 				return nil, fmt.Errorf("insufficient remaining input length %d for offset", len(p))
 			}

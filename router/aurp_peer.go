@@ -75,6 +75,10 @@ type AURPPeer struct {
 	pendingEventsMu sync.Mutex
 	pendingEvents   aurp.EventTuples
 
+	// For combining successive extended ZI-Rsp packets.
+	ziAccumulatorMu sync.Mutex
+	ziAccumulator   *ZIAccumulator
+
 	// The logger.
 	logger *slog.Logger
 
@@ -116,13 +120,7 @@ func (p *AURPPeer) addPendingEvent(ec aurp.EventCode, route *Route) {
 	if _, isAURP := route.Target.(*AURPPeer); isAURP && ec != aurp.EventCodeNRC {
 		return
 	}
-	et := aurp.EventTuple{
-		EventCode:  ec,
-		Extended:   route.Extended,
-		RangeStart: route.NetStart,
-		Distance:   route.Distance,
-		RangeEnd:   route.NetEnd,
-	}
+	et := route.AURPEventTuple(ec)
 	switch ec {
 	case aurp.EventCodeND, aurp.EventCodeNRC:
 		et.Distance = 0 // "The distance field does not apply to ND or NRC event tuples and should be set to 0."
@@ -133,24 +131,24 @@ func (p *AURPPeer) addPendingEvent(ec aurp.EventCode, route *Route) {
 }
 
 // NetworkAdded implements RouteTableObserver.
-func (p *AURPPeer) NetworkAdded(newBest Route) {
-	p.addPendingEvent(aurp.EventCodeNA, &newBest)
+func (p *AURPPeer) NetworkAdded(newBest *Route) {
+	p.addPendingEvent(aurp.EventCodeNA, newBest)
 }
 
 // NetworkDeleted implements RouteTableObserver.
-func (p *AURPPeer) NetworkDeleted(oldBest Route) {
-	p.addPendingEvent(aurp.EventCodeND, &oldBest)
+func (p *AURPPeer) NetworkDeleted(oldBest *Route) {
+	p.addPendingEvent(aurp.EventCodeND, oldBest)
 }
 
 // BestNetworkChanged implements RouteTableObserver.
-func (p *AURPPeer) BestNetworkChanged(oldBest, newBest Route) {
+func (p *AURPPeer) BestNetworkChanged(oldBest, newBest *Route) {
 	switch {
 	case oldBest.Target.Class() != TargetClassAURPPeer && newBest.Target.Class() == TargetClassAURPPeer:
 		// NRC is a fancy variation on ND.
-		p.addPendingEvent(aurp.EventCodeNRC, &newBest)
+		p.addPendingEvent(aurp.EventCodeNRC, newBest)
 
-	case oldBest.Distance != newBest.Distance:
-		p.addPendingEvent(aurp.EventCodeNDC, &newBest)
+	case oldBest.Distance() != newBest.Distance():
+		p.addPendingEvent(aurp.EventCodeNDC, newBest)
 	}
 }
 
@@ -674,38 +672,24 @@ func (p *AURPPeer) handleRIReq(logger *slog.Logger, pkt *aurp.RIReqPacket) error
 	// Build up the slice of network tuples
 	var nets aurp.NetworkTuples
 
-	// TODO: filter these by HiddenZones
-	for r := range p.RouteTable.ValidRoutesForClass(TargetClassDirect) {
-		// Being direct, the best route should be the direct, and
-		// the best distance should always be 0.
-		nets = append(nets, aurp.NetworkTuple{
-			Extended:   r.Extended,
-			RangeStart: r.NetStart,
-			RangeEnd:   r.NetEnd,
-			Distance:   r.Distance,
-		})
-	}
 	// TODO: filter these by ExtraAdvertisedZones and HiddenZones
-	for r := range p.RouteTable.ValidRoutesForClass(TargetClassAppleTalkPeer) {
-		// Check this route is the best route for the network.
-		// If not, per split-horizon it should be hidden.
-		best := p.RouteTable.Lookup(r.NetStart)
-		if best.Zero() || best.Target.Class() != TargetClassAppleTalkPeer {
-			continue
-		}
+	for r := range p.RouteTable.BestRoutes {
+		// Only include routes configured directly or learned over local
+		// AppleTalk networks.
+		switch r.Target.Class() {
+		case TargetClassDirect:
+			// Being direct, the best route should be the direct, and
+			// the best distance should always be 0.
+			nets = append(nets, r.AURPNetworkTuple())
 
-		// Filter routes where the metric is so high that the peer
-		// won't be able to use it
-		if best.Distance >= maxRouteDistance {
-			continue
+		case TargetClassAppleTalkPeer:
+			// Filter routes where the metric is so high that the peer
+			// won't be able to use it
+			if r.Distance() >= maxRouteDistance {
+				continue
+			}
+			nets = append(nets, r.AURPNetworkTuple())
 		}
-
-		nets = append(nets, aurp.NetworkTuple{
-			Extended:   best.Extended,
-			RangeStart: best.NetStart,
-			RangeEnd:   best.NetEnd,
-			Distance:   best.Distance,
-		})
 	}
 	p.Transport.ResetLocalSeq()
 	// TODO: Split tuples across multiple packets as required
@@ -1049,16 +1033,38 @@ func (p *AURPPeer) handleZIRsp(logger *slog.Logger, pkt *aurp.ZIRspPacket) error
 		return err
 	}
 
-	logger.Debug("AURP Peer: Learned about these zones", "zones", pkt.Zones)
-	for _, zt := range pkt.Zones {
-		// Filter out our own networks, because we manage those.
-		// (A peer that is reflecting routes is probably reflecting zones too.)
-		route := p.RouteTable.Lookup(zt.Network)
-		if route.Target != nil && route.Target.Class() == TargetClassDirect {
+	logger.Debug("AURP Peer: Learned about these zones", "zones", pkt.Tuples)
+
+	// Accumulate the zone information into a more useful structure
+	if p.ziAccumulator == nil {
+		p.ziAccumulator = NewZIAccumulator(int(pkt.Count))
+	}
+	for _, zt := range pkt.Tuples {
+		p.ziAccumulator.Add(zt.Network, zt.Name)
+	}
+
+	// If it's a non-extended reply, we can assume the zone lists are complete,
+	// or at least ready for processing:
+	// "Note When sending a nonextended ZI-Rsp packet, an exterior router
+	// should attempt to specify the correct number of zone tuples. However,
+	// an exterior router receiving a nonextended ZI-Rsp packet should process
+	// all tuples contained in the packet, regardless of the number indicated in
+	// the header."
+	//
+	// OTOH if it's an extended packet, we need a complete collection first.
+	if pkt.Subcode == aurp.SubcodeZoneInfoExt && !p.ziAccumulator.Done() {
+		return nil
+	}
+
+	for n, zns := range p.ziAccumulator.All {
+		// Only add the zones to routes targeting this peer.
+		route := p.RouteTable.LookupByKey(p, n)
+		if route == nil {
 			continue
 		}
-		p.RouteTable.AddZonesToNetwork(zt.Network, zt.Name)
+		p.RouteTable.SetRouteZones(route, zns)
 	}
+	p.ziAccumulator = nil
 	return nil
 }
 

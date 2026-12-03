@@ -56,7 +56,7 @@ func (rtr *Router) Forward(ctx context.Context, ddpOut *ddp.ExtPacket) error {
 // (It does not check or adjust the hop count.)
 func (rtr *Router) Output(ctx context.Context, ddpOut *ddp.ExtPacket) error {
 	route := rtr.RouteTable.Lookup(ddpOut.DstNet)
-	if route.Zero() {
+	if route == nil {
 		return fmt.Errorf("no route for packet (dstnet %d); dropping packet", ddpOut.DstNet)
 	}
 

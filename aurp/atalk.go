@@ -16,7 +16,11 @@
 
 package aurp
 
-import "io"
+import (
+	"io"
+
+	"drjosh.dev/jrouter/internal/accio"
+)
 
 // AppleTalkPacket is for encapsulated AppleTalk traffic.
 type AppleTalkPacket struct {
@@ -26,8 +30,8 @@ type AppleTalkPacket struct {
 }
 
 func (p *AppleTalkPacket) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.writeTo(&p.DomainHeader)
-	a.write(p.Data)
-	return a.ret()
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&p.DomainHeader)
+	a.Write(p.Data)
+	return a.State()
 }

@@ -36,7 +36,7 @@ func TestZoneTuplesEncoding(t *testing.T) {
 
 	got := b.Bytes()
 	want := append([]byte{
-		0x00, 0x01, // Number of zone tuples
+		// 0x00, 0x01, // Number of zone tuples
 		0x00, 0x64, // Network number
 		0x11, // Length of string
 	}, zones[0].Name...)

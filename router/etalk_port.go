@@ -34,6 +34,7 @@ import (
 	"drjosh.dev/jrouter/status"
 	"github.com/google/gopacket/pcap"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/sfiera/multitalk/pkg/ethernet"
 	"github.com/sfiera/multitalk/pkg/ethertalk"
 )
@@ -81,7 +82,8 @@ type EtherTalkPort struct {
 	netStart        ddp.Network
 	netEnd          ddp.Network
 	defaultZoneName string
-	availableZones  Set[string]
+	availableZones  *SSet[string]
+	ziAccumulators  *xsync.Map[ddp.Addr, *ZIAccumulator] // peer router -> zone info
 
 	// Outbound packet queueing
 	outboxesMu        sync.Mutex
@@ -97,7 +99,8 @@ func (router *Router) NewEtherTalkPort(
 	netEnd ddp.Network,
 	defaultZoneName string,
 	availableZones Set[string],
-	pcapHandle *pcap.Handle) *EtherTalkPort {
+	pcapHandle *pcap.Handle,
+) *EtherTalkPort {
 
 	port := &EtherTalkPort{
 		// Add router to port
@@ -109,12 +112,15 @@ func (router *Router) NewEtherTalkPort(
 		netStart:        netStart,
 		netEnd:          netEnd,
 		defaultZoneName: defaultZoneName,
-		availableZones:  availableZones,
+		availableZones:  MakeSSet[string](),
 		pcapHandle:      pcapHandle,
+		ziAccumulators:  xsync.NewMap[ddp.Addr, *ZIAccumulator](),
 
 		outboxes:          make(map[<-chan struct{}]*outbox),
 		outboxesChangedCh: make(chan struct{}, 1),
 	}
+	port.availableZones.Add(availableZones)
+
 	// Add port to router
 	router.Ports = append(router.Ports, port)
 
@@ -122,14 +128,12 @@ func (router *Router) NewEtherTalkPort(
 	port.aarpMachine = NewAARPMachine(port.logger, port, ethernetAddr)
 
 	// Add port to routing table
-	if _, err := router.RouteTable.UpsertRoute(port, true /* extended */, netStart, netEnd, 0); err != nil {
+	route, err := router.RouteTable.UpsertRoute(port, true /* extended */, netStart, netEnd, 0)
+	if err != nil {
 		port.logger.Error("Couldn't create route for EtherTalk port", "error", err)
 		os.Exit(1)
 	}
-	if err := router.RouteTable.AddZonesToNetwork(netStart, availableZones.ToSlice()...); err != nil {
-		port.logger.Error("Couldn't add zones to route that was just created", "error", err)
-		os.Exit(1)
-	}
+	router.RouteTable.SetRouteZones(route, availableZones.ToSlice())
 	return port
 }
 
@@ -158,10 +162,7 @@ func (port *EtherTalkPort) Outbox(ctx context.Context) {
 			0: {Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())},
 			1: {Dir: reflect.SelectRecv, Chan: reflect.ValueOf(port.outboxesChangedCh)},
 		}
-		func() {
-			port.outboxesMu.Lock()
-			defer port.outboxesMu.Unlock()
-
+		withLock(&port.outboxesMu, func() {
 			if len(port.outboxes) == 0 {
 				statusStr.Store("No outboxes pending")
 				return
@@ -176,7 +177,7 @@ func (port *EtherTalkPort) Outbox(ctx context.Context) {
 					Dir: reflect.SelectRecv, Chan: reflect.ValueOf(waitCh),
 				})
 			}
-		}()
+		})
 
 		chosen, _, _ := reflect.Select(cases)
 		switch chosen {

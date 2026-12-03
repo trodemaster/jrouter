@@ -22,6 +22,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+
+	"drjosh.dev/jrouter/internal/accio"
 )
 
 // Header represents an AURP packet header. It includes the AURP-Tr header,
@@ -35,11 +37,11 @@ type Header struct {
 
 // WriteTo writes the encoded form of the header to w.
 func (h *Header) WriteTo(w io.Writer) (int64, error) {
-	a := acc(w)
-	a.writeTo(&h.TrHeader)
-	a.write16(uint16(h.CommandCode))
-	a.write16(uint16(h.Flags))
-	return a.ret()
+	a := accio.NewAccWriter(w)
+	a.WriteTo(&h.TrHeader)
+	a.Write16(uint16(h.CommandCode))
+	a.Write16(uint16(h.Flags))
+	return a.State()
 }
 
 // AURPHeader returns itself.
