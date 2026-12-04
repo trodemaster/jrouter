@@ -190,7 +190,7 @@ func (port *EtherTalkPort) handleZIPReply(ddpIn *ddp.ExtPacket, zipIn *zip.Reply
 	for n, zs := range acc.All {
 		route := port.router.RouteTable.LookupByKey(peer, n)
 		if route == nil {
-
+			continue
 		}
 		port.router.RouteTable.SetRouteZones(route, zs)
 	}
