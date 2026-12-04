@@ -196,7 +196,7 @@ func (port *EtherTalkPort) handleZIPReply(ddpIn *ddp.ExtPacket, zipIn *zip.Reply
 	}
 
 	// We're done with the accumulator
-	port.ziAccumulators.Store(peer.PeerAddr, nil)
+	port.ziAccumulators.Delete(peer.PeerAddr)
 	return nil
 }
 
