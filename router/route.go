@@ -18,6 +18,7 @@ package router
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -31,24 +32,22 @@ const (
 	maxRouteDistance = 15
 )
 
+var (
+	errNilRoute = errors.New("nil route")
+	errNoZones  = errors.New("no zones")
+	errExpired  = errors.New("expired")
+)
+
 // Route represents a route: a destination network range, a way to send packets
 // towards the destination, and some other data that affects whether the route
 // is used.
 type Route struct {
 	// Fixed fields - these do not change after creating a Route
-	RouteKey // Uniquely identifies the route, embeds Target and NetStart
-
-	// reference back to the network struct (RouteTable.byNetwork[netStart]).
-	network *network
+	Target  RouteTarget // where packets go when using this route
+	network *network    // reference back to the network struct for this route.
 
 	// Mutable fields below here - so need a mutex
 	mu sync.RWMutex
-
-	// Extended vs non-extended network
-	extended bool
-
-	// netEnd is the end of the network number range (inclusive).
-	netEnd ddp.Network
 
 	// distance is measured in hops.
 	distance uint8
@@ -72,10 +71,8 @@ func (r *Route) Clone() *Route {
 		return nil
 	}
 	return &Route{
-		RouteKey: r.RouteKey,
+		Target:   r.Target,
 		network:  r.network,
-		extended: r.extended,
-		netEnd:   r.netEnd,
 		distance: r.distance,
 		lastSeen: r.lastSeen,
 		zones:    r.zones,
@@ -84,16 +81,16 @@ func (r *Route) Clone() *Route {
 
 // Extended reports whether the route is for an extended network.
 func (r *Route) Extended() bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.extended
+	return r.network.Extended
+}
+
+func (r *Route) NetStart() ddp.Network {
+	return r.network.NetStart
 }
 
 // NetEnd returns the end of the network number range (inclusive).
 func (r *Route) NetEnd() ddp.Network {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.netEnd
+	return r.network.NetEnd
 }
 
 // Distance returns the routing distance (in hops).
@@ -126,9 +123,9 @@ func (r *Route) RTMPNetworkTuple() rtmp.NetworkTuple {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return rtmp.NetworkTuple{
-		Extended:   r.extended,
-		RangeStart: r.NetStart,
-		RangeEnd:   r.netEnd,
+		Extended:   r.network.Extended,
+		RangeStart: r.network.NetStart,
+		RangeEnd:   r.network.NetEnd,
 		Distance:   r.distance,
 	}
 }
@@ -139,10 +136,10 @@ func (r *Route) AURPNetworkTuple() aurp.NetworkTuple {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return aurp.NetworkTuple{
-		Extended:   r.extended,
-		RangeStart: r.NetStart,
+		Extended:   r.network.Extended,
+		RangeStart: r.network.NetStart,
 		Distance:   r.distance,
-		RangeEnd:   r.netEnd,
+		RangeEnd:   r.network.NetEnd,
 	}
 }
 
@@ -153,10 +150,10 @@ func (r *Route) AURPEventTuple(eventCode aurp.EventCode) aurp.EventTuple {
 	defer r.mu.RUnlock()
 	return aurp.EventTuple{
 		EventCode:  eventCode,
-		Extended:   r.extended,
-		RangeStart: r.NetStart,
+		Extended:   r.network.Extended,
+		RangeStart: r.network.NetStart,
 		Distance:   r.distance,
-		RangeEnd:   r.netEnd,
+		RangeEnd:   r.network.NetEnd,
 	}
 }
 
@@ -164,19 +161,39 @@ func (r *Route) AURPEventTuple(eventCode aurp.EventCode) aurp.EventTuple {
 // A valid route is not nil, has some zone names associated with it, and if it
 // is learned from an AppleTalk router, the last data update is not too old.
 func (r *Route) Valid() bool {
+	return r.Validate() == nil
+}
+
+// Validate is like Valid, but reports the reason the route is invalid.
+func (r *Route) Validate() error {
 	if r == nil {
-		return false
+		return errNilRoute
 	}
 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.zones.Len() == 0 {
-		return false
+		return errNoZones
 	}
 	if r.Target.Class() == TargetClassAppleTalkPeer {
-		return time.Since(r.lastSeen) <= maxRouteAge
+		if time.Since(r.lastSeen) > maxRouteAge {
+			return errExpired
+		}
 	}
-	return true
+	return nil
+}
+
+// Expired reports if a route has expired and is eligible to be deleted.
+func (r *Route) Expired() bool {
+	if r == nil {
+		return true
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.Target.Class() == TargetClassAppleTalkPeer {
+		return time.Since(r.lastSeen) > maxRouteAge
+	}
+	return false
 }
 
 // ZoneNames returns the zone names for the network associated with this route.

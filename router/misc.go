@@ -154,6 +154,14 @@ func nilToZero[T any](a any) T {
 	return a.(T)
 }
 
+// bool2Int maps false to 0 and true to 1.
+func bool2Int(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 // withLock runs f under the lock l.
 func withLock(l sync.Locker, f func()) {
 	l.Lock()

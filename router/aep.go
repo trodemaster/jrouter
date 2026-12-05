@@ -42,6 +42,7 @@ func (rtr *Router) HandleAEP(ctx context.Context, ddpIn *ddp.ExtPacket) error {
 		// Uno Reverso the packet
 		// "The client can send the Echo Request datagram through any socket
 		// the client has open, and the Echo Reply will come back to this socket."
+		ddpIn.HopCount = 0
 		ddpIn.DstNet, ddpIn.SrcNet = ddpIn.SrcNet, ddpIn.DstNet
 		ddpIn.DstNode, ddpIn.SrcNode = ddpIn.SrcNode, ddpIn.DstNode
 		ddpIn.DstSocket, ddpIn.SrcSocket = ddpIn.SrcSocket, ddpIn.DstSocket

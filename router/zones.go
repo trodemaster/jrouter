@@ -17,6 +17,8 @@
 package router
 
 import (
+	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -29,14 +31,14 @@ import (
 type ZIAccumulator struct {
 	mu           sync.Mutex
 	have, target int
-	zonesByNet   map[ddp.Network][]string
+	zonesByNet   map[ddp.Network]Set[string]
 }
 
 // NewZIAccumulator creates a new ZIAccumulator.
 func NewZIAccumulator(target int) *ZIAccumulator {
 	return &ZIAccumulator{
 		target:     target,
-		zonesByNet: make(map[ddp.Network][]string),
+		zonesByNet: make(map[ddp.Network]Set[string]),
 	}
 }
 
@@ -44,10 +46,14 @@ func (a *ZIAccumulator) Add(n ddp.Network, z string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.have++
-	a.zonesByNet[n] = append(a.zonesByNet[n], z)
+	if a.zonesByNet[n] == nil {
+		a.zonesByNet[n] = MakeSet(z)
+		return
+	}
+	a.zonesByNet[n].Insert(z)
 }
 
-func (a *ZIAccumulator) All(yield func(ddp.Network, []string) bool) {
+func (a *ZIAccumulator) All(yield func(ddp.Network, Set[string]) bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	maps.All(a.zonesByNet)(yield)
@@ -59,37 +65,51 @@ func (a *ZIAccumulator) Done() bool {
 	return a.have >= a.target
 }
 
-// SetRouteZones sets the zones associated with a route. It assumes the list of
+// SetZones sets the zones associated with a route. It assumes the list of
 // zone names is complete.
-func (rt *RouteTable) SetRouteZones(r *Route, zs []string) {
-	oldBest := rt.Lookup(r.NetStart).Clone()
+func (rt *RouteTable) SetZones(ctx context.Context, target RouteTarget, netStart ddp.Network, zones Set[string]) error {
+	ret := make(chan error)
+	rt.commands <- setZonesCmd{
+		target:   target,
+		netStart: netStart,
+		zones:    zones,
+		ret:      ret,
+	}
+	return waitErr(ctx, ret)
+}
+
+func (rt *RouteTable) setZones(target RouteTarget, netStart ddp.Network, zones Set[string]) error {
+	oldBest := rt.Lookup(netStart).Clone()
+
+	r := rt.byKey[routeKey{target, netStart}]
+	if r == nil {
+		return fmt.Errorf("route (%v, %d) not found", target, netStart)
+	}
 
 	// Replace the zones in the route
 	var oldZones Set[string]
-	newZones := MakeSet(zs...)
 	withLock(&r.mu, func() {
-		oldZones, r.zones = r.zones, newZones
+		oldZones, r.zones = r.zones, zones
 	})
 
-	// Now update netsByZone
-	for _, z := range zs {
+	// Update reference counts
+	for z := range zones {
 		if oldZones.Contains(z) {
 			// z was in the route before, it is still present.
 			delete(oldZones, z)
 			continue
 		}
 		// z is a new addition to the route. Increment the reference count.
-		rt.netsByZoneRetain(z, r.NetStart)
+		rt.netsByZoneRetain(z, r.NetStart())
 	}
 	for z := range oldZones {
 		// z was removed from the route. Decrement the reference count.
-		rt.netsByZoneRelease(z, r.NetStart)
+		rt.netsByZoneRelease(z, r.NetStart())
 	}
 
-	// Setting the zones changes validity of the route. We don't need to re-sort
-	// within byNetwork because it is only sorted by distance.
-	newBest := rt.Lookup(r.NetStart)
-	rt.informObservers(oldBest, newBest)
+	// Setting the zones usually makes a route valid.
+	rt.informObservers(oldBest, rt.updateBest(r.network))
+	return nil
 }
 
 // ZonesForNetworks returns a map of network numbers to zone names in each.
@@ -113,8 +133,17 @@ func (rt *RouteTable) ZonesForNetworks(networks []ddp.Network) map[ddp.Network][
 // RoutesForZone returns best routes for the zone name.
 // (Zones can span multiple different networks.) This is used for handling
 // NBP BrRq.
-func (rt *RouteTable) RoutesForZone(zone string) []*Route {
-	netsRC, _ := rt.netsRCByZone.Load(zone)
+func (rt *RouteTable) RoutesForZone(ctx context.Context, zone string) []*Route {
+	ret := make(chan []*Route, 1)
+	rt.commands <- routesForZoneCmd{
+		zone: zone,
+		ret:  ret,
+	}
+	return waitRecv(ctx, ret)
+}
+
+func (rt *RouteTable) routesForZone(zone string) []*Route {
+	netsRC := rt.netsRCByZone[zone]
 	if netsRC == nil {
 		return nil
 	}
@@ -125,10 +154,8 @@ func (rt *RouteTable) RoutesForZone(zone string) []*Route {
 	// the best (lowest distance) valid route per network. This may mean some
 	// networks where _some_ route has the zone will be filtered out, because
 	// the _best_ route for the network _isn't_ advertising the zone.
-	for n, rc := range netsRC.All() {
-		if rc < 1 {
-			continue
-		}
+	for n := range netsRC {
+		// rc itself will be at least 1, otherwise release deletes it
 		if best := rt.Lookup(n); best.HasZone(zone) {
 			out = append(out, best)
 		}
@@ -139,16 +166,20 @@ func (rt *RouteTable) RoutesForZone(zone string) []*Route {
 // AllZoneNames returns all zone names known to the router where the best route
 // for each network is advertising the zone. This is used by the ZIP
 // GetZoneList function.
-func (rt *RouteTable) AllZoneNames() []string {
+func (rt *RouteTable) AllZoneNames(ctx context.Context) []string {
+	ret := make(chan []string, 1)
+	rt.commands <- allZoneNamesCmd{ret: ret}
+	return waitRecv(ctx, ret)
+}
+
+func (rt *RouteTable) allZoneNames() []string {
 	return slices.Sorted(func(yield func(string) bool) {
 		// For all zones and their supporting networks...
-		for zn, netsRC := range rt.netsRCByZone.All() {
+		for zn, netsRC := range rt.netsRCByZone {
 			// Check that at least one of the networks has a best route that is
 			// advertising the zone.
-			for n, rc := range netsRC.All() {
-				if rc < 1 {
-					continue
-				}
+			for n := range netsRC {
+				// rc itself will be at least 1, otherwise release deletes it
 				if rt.Lookup(n).HasZone(zn) {
 					if !yield(zn) {
 						return

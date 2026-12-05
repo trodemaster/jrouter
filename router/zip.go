@@ -51,7 +51,7 @@ func (port *EtherTalkPort) handleZIPZIP(ctx context.Context, ddpIn *ddp.ExtPacke
 		return port.handleZIPQuery(ctx, ddpIn, zipIn)
 
 	case *zip.ReplyPacket:
-		return port.handleZIPReply(ddpIn, zipIn)
+		return port.handleZIPReply(ctx, ddpIn, zipIn)
 
 	case *zip.GetNetInfoPacket:
 		return port.handleZIPGetNetInfo(ctx, ddpIn, zipIn)
@@ -162,7 +162,7 @@ func (port *EtherTalkPort) handleZIPQuery(ctx context.Context, ddpIn *ddp.ExtPac
 	return nil
 }
 
-func (port *EtherTalkPort) handleZIPReply(ddpIn *ddp.ExtPacket, zipIn *zip.ReplyPacket) error {
+func (port *EtherTalkPort) handleZIPReply(ctx context.Context, ddpIn *ddp.ExtPacket, zipIn *zip.ReplyPacket) error {
 	port.logger.Debug("ZIP: Got Reply", "extended", zipIn.Extended, "count", zipIn.Count, "tuples", zipIn.Tuples)
 	peer := EtherTalkPeer{
 		Port:     port,
@@ -188,11 +188,7 @@ func (port *EtherTalkPort) handleZIPReply(ddpIn *ddp.ExtPacket, zipIn *zip.Reply
 
 	// Integrate new zone information into route table.
 	for n, zs := range acc.All {
-		route := port.router.RouteTable.LookupByKey(peer, n)
-		if route == nil {
-			continue
-		}
-		port.router.RouteTable.SetRouteZones(route, zs)
+		port.router.RouteTable.SetZones(ctx, peer, n, zs)
 	}
 
 	// We're done with the accumulator
@@ -298,7 +294,7 @@ func (port *EtherTalkPort) handleZIPTReq(ctx context.Context, ddpIn *ddp.ExtPack
 
 	switch gzl.Function {
 	case zip.FunctionGetZoneList:
-		resp.Zones = port.router.RouteTable.AllZoneNames()
+		resp.Zones = port.router.RouteTable.AllZoneNames(ctx)
 
 	case zip.FunctionGetLocalZones:
 		resp.Zones = port.availableZones.ToSlice()

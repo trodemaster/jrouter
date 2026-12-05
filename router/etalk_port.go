@@ -67,6 +67,8 @@ Status: {{.Status}}<br/>
 {{end}}
 `
 
+var errPortNotReady = errors.New("port not ready")
+
 // EtherTalkPort is all the data and helpers needed for EtherTalk on one port.
 type EtherTalkPort struct {
 	// General references to broader things
@@ -76,6 +78,7 @@ type EtherTalkPort struct {
 	logger          *slog.Logger
 	pcapHandle      *pcap.Handle
 	aarpMachine     *AARPMachine
+	incomingCh      chan *ddp.ExtPacket
 	myAddr          ddp.Addr
 	device          string
 	ethernetAddr    ethernet.Addr
@@ -85,6 +88,9 @@ type EtherTalkPort struct {
 	availableZones  *SSet[string]
 	ziAccumulators  *xsync.Map[ddp.Addr, *ZIAccumulator] // peer router -> zone info
 
+	// Closed when the port is ready to send general traffic
+	readyCh chan struct{}
+
 	// Outbound packet queueing
 	outboxesMu        sync.Mutex
 	outboxes          map[<-chan struct{}]*outbox
@@ -93,6 +99,7 @@ type EtherTalkPort struct {
 
 // NewEtherTalkPort defines a new EtherTalk port for the router.
 func (router *Router) NewEtherTalkPort(
+	ctx context.Context,
 	device string,
 	ethernetAddr ethernet.Addr,
 	netStart ddp.Network,
@@ -106,6 +113,7 @@ func (router *Router) NewEtherTalkPort(
 		// Add router to port
 		router: router,
 
+		incomingCh:      make(chan *ddp.ExtPacket, 1024), // arbitrary capacity
 		logger:          router.Logger.With("device", device),
 		device:          device,
 		ethernetAddr:    ethernetAddr,
@@ -115,6 +123,8 @@ func (router *Router) NewEtherTalkPort(
 		availableZones:  MakeSSet[string](),
 		pcapHandle:      pcapHandle,
 		ziAccumulators:  xsync.NewMap[ddp.Addr, *ZIAccumulator](),
+
+		readyCh: make(chan struct{}),
 
 		outboxes:          make(map[<-chan struct{}]*outbox),
 		outboxesChangedCh: make(chan struct{}, 1),
@@ -127,23 +137,27 @@ func (router *Router) NewEtherTalkPort(
 	// Add AARP to port
 	port.aarpMachine = NewAARPMachine(port.logger, port, ethernetAddr)
 
+	// TODO: Move after when the port is ready
 	// Add port to routing table
-	route, err := router.RouteTable.UpsertRoute(port, true /* extended */, netStart, netEnd, 0)
+	_, err := router.RouteTable.UpsertRoute(ctx, port, true /* extended */, netStart, netEnd, 0)
 	if err != nil {
 		port.logger.Error("Couldn't create route for EtherTalk port", "error", err)
 		os.Exit(1)
 	}
-	router.RouteTable.SetRouteZones(route, availableZones.ToSlice())
+	if err := router.RouteTable.SetZones(ctx, port, netStart, availableZones); err != nil {
+		port.logger.Error("Couldn't set zones for EtherTalk port", "error", err)
+		os.Exit(1)
+	}
 	return port
 }
 
-// Outbox runs a loop that waits for AARP resolutions to complete, and once they
-// are, transmit packets that were buffered.
-func (port *EtherTalkPort) Outbox(ctx context.Context) {
+// SendPackets runs a loop that waits for AARP resolutions to complete, and once
+// they are, transmit packets that were buffered.
+func (port *EtherTalkPort) SendPackets(ctx context.Context) {
 	var statusStr atomic.Value
 	statusStr.Store("Initialising")
 	ctx, _ = status.AddItem(ctx,
-		"Outbound",
+		"Send packets (Outbox)",
 		outboxStatusTemplate,
 		func(ctx context.Context) (any, error) {
 			return map[string]any{
@@ -152,7 +166,7 @@ func (port *EtherTalkPort) Outbox(ctx context.Context) {
 			}, nil
 		},
 	)
-	defer statusStr.Store("EtherTalk Outbox goroutine exited!")
+	defer statusStr.Store("EtherTalkPort SendPackets goroutine exited!")
 
 	resolveTicker := time.Tick(aarpRequestRetransmit)
 
@@ -217,11 +231,94 @@ func (port *EtherTalkPort) Outbox(ctx context.Context) {
 	}
 }
 
-// Serve runs a loop that reads AARP or AppleTalk packets from the network
-// device, and handles them.
-func (port *EtherTalkPort) Serve(ctx context.Context) {
-	ctx, setStatus, _ := status.AddSimpleItem(ctx, "Inbound")
-	defer setStatus("EtherTalk Serve goroutine exited!")
+// ProcessPackets handles AppleTalk packets. It waits for AARP to settle on an address
+// before handling packets.
+func (port *EtherTalkPort) ProcessPackets(ctx context.Context) {
+	ctx, setStatus, _ := status.AddSimpleItem(ctx, "Process packets")
+	defer setStatus("EtherTalkPort ProcessPackets goroutine exited!")
+	setStatus("Awaiting startup")
+
+	assignedCh := port.aarpMachine.Assigned() // set to nil once ready
+	for {
+		select {
+		case <-ctx.Done():
+			return
+
+		case <-assignedCh:
+			setStatus("Marking port ready")
+			myAddr, _ := port.aarpMachine.Address()
+			port.myAddr = myAddr.Proto
+			// We can now handle more interesting traffic now that we have a
+			// non-tentative address.
+			close(port.readyCh)
+			assignedCh = nil // skip this case in future
+
+		case ddpIn := <-port.incomingCh:
+			// Wait for the port to become ready
+			select {
+			case <-port.readyCh:
+				// continue below
+			default:
+				port.logger.Debug("Received a DDP packet, but port is not yet ready for general traffic. Dropping")
+				continue
+			}
+
+			setStatus("Handling DDP packet")
+
+			// Packet for us? Our network?
+			// "The network number 0 is reserved to mean unknown; by default
+			// it specifies the local network to which the node is
+			// connected. Packets whose destination network number is 0 are
+			// addressed to a node on the local network."
+			if ddpIn.DstNet != ddp.NetworkLocal && !(ddpIn.DstNet >= port.netStart && ddpIn.DstNet <= port.netEnd) {
+				// Is it for a network in the routing table?
+				if err := port.router.Forward(ctx, ddpIn); err != nil {
+					port.logger.Error("DDP: Couldn't forward packet", "error", err)
+				}
+				continue
+			}
+
+			// To me?
+			// "Node ID 0 indicates any router on the network"- I'm a router
+			// "node ID $FF indicates either a network-wide or zone-specific
+			// broadcast"- that's relevant
+			if ddpIn.DstNode != ddp.NodeAnyRouter && ddpIn.DstNode != ddp.NodeBroadcast && ddpIn.DstNode != port.myAddr.Node {
+				continue
+			}
+
+			switch ddpIn.DstSocket {
+			case ddp.SocketRTMP:
+				if err := port.HandleRTMP(ctx, ddpIn); err != nil {
+					port.logger.Error("RTMP: Couldn't handle packet", "error", err)
+				}
+
+			case ddp.SocketNBP:
+				if err := port.HandleNBP(ctx, ddpIn); err != nil {
+					port.logger.Error("NBP: Couldn't handle packet", "error", err)
+				}
+
+			case ddp.SocketAEP:
+				if err := port.router.HandleAEP(ctx, ddpIn); err != nil {
+					port.logger.Error("AEP: Couldn't handle packet", "error", err)
+				}
+
+			case ddp.SocketZIP:
+				if err := port.HandleZIP(ctx, ddpIn); err != nil {
+					port.logger.Error("ZIP: Couldn't handle packet", "error", err)
+				}
+
+			default:
+				port.logger.Error("DDP: No handler for socket", "dst-socket", ddpIn.DstSocket)
+			}
+		}
+	}
+}
+
+// ReadPackets runs a loop that reads AARP or AppleTalk packets from the network
+// device, and sends them either to the AARP machine or to the Run goroutine.
+func (port *EtherTalkPort) ReadPackets(ctx context.Context) {
+	ctx, setStatus, _ := status.AddSimpleItem(ctx, "Read packets")
+	defer setStatus("EtherTalkPort ReadPackets goroutine exited!")
 	setStatus(fmt.Sprintf("Listening on %s", port.device))
 
 	for {
@@ -255,7 +352,6 @@ func (port *EtherTalkPort) Serve(ctx context.Context) {
 
 		switch ethFrame.SNAPProto {
 		case ethertalk.AARPProto:
-			// port.Logger.Debug("Got an AARP frame")
 			promLabels := prometheus.Labels{"port": port.device}
 			aarpPacketsInCounter.With(promLabels).Inc()
 			aarpBytesInCounter.With(promLabels).Add(float64(len(rawPkt)))
@@ -263,16 +359,7 @@ func (port *EtherTalkPort) Serve(ctx context.Context) {
 			port.aarpMachine.Handle(ctx, ethFrame)
 
 		case ethertalk.AppleTalkProto:
-			// port.Logger.Debug("Got an AppleTalk frame")
-
-			// Workaround for strict length checking in sfiera/multitalk
 			payload := ethFrame.Payload
-			// if len(payload) < 2 {
-			// 	port.logger.Error("Couldn't unmarshal DDP packet: too small", "payload-length", len(payload))
-			// }
-			// if size := binary.BigEndian.Uint16(payload[:2]) & 0x3ff; len(payload) > int(size) {
-			// 	payload = payload[:size]
-			// }
 
 			ddpIn, err := ddp.Unmarshal(payload, false)
 			if err != nil {
@@ -307,58 +394,11 @@ func (port *EtherTalkPort) Serve(ctx context.Context) {
 				// port.Logger.Debug(fmt.Sprintf("DDP: Gleaned that %d.%d -> %v", srcAddr.Network, srcAddr.Node, ethFrame.Src))
 			}
 
-			// Packet for us? First, who am I?
-			myAddr, ok := port.aarpMachine.Address()
-			if !ok {
-				continue
-			}
-			port.myAddr = myAddr.Proto
-
-			// Our network?
-			// "The network number 0 is reserved to mean unknown; by default
-			// it specifies the local network to which the node is
-			// connected. Packets whose destination network number is 0 are
-			// addressed to a node on the local network."
-			// TODO: more generic routing
-			if ddpIn.DstNet != ddp.NetworkLocal && !(ddpIn.DstNet >= port.netStart && ddpIn.DstNet <= port.netEnd) {
-				// Is it for a network in the routing table?
-				if err := port.router.Forward(ctx, ddpIn); err != nil {
-					port.logger.Error("DDP: Couldn't forward packet", "error", err)
-				}
-				continue
-			}
-
-			// To me?
-			// "Node ID 0 indicates any router on the network"- I'm a router
-			// "node ID $FF indicates either a network-wide or zone-specific
-			// broadcast"- that's relevant
-			if ddpIn.DstNode != ddp.NodeAnyRouter && ddpIn.DstNode != ddp.NodeBroadcast && ddpIn.DstNode != myAddr.Proto.Node {
-				continue
-			}
-
-			switch ddpIn.DstSocket {
-			case ddp.SocketRTMP:
-				if err := port.HandleRTMP(ctx, ddpIn); err != nil {
-					port.logger.Error("RTMP: Couldn't handle packet", "error", err)
-				}
-
-			case ddp.SocketNBP:
-				if err := port.HandleNBP(ctx, ddpIn); err != nil {
-					port.logger.Error("NBP: Couldn't handle packet", "error", err)
-				}
-
-			case ddp.SocketAEP:
-				if err := port.router.HandleAEP(ctx, ddpIn); err != nil {
-					port.logger.Error("AEP: Couldn't handle packet", "error", err)
-				}
-
-			case ddp.SocketZIP:
-				if err := port.HandleZIP(ctx, ddpIn); err != nil {
-					port.logger.Error("ZIP: Couldn't handle packet", "error", err)
-				}
-
-			default:
-				port.logger.Error("DDP: No handler for socket", "dst-socket", ddpIn.DstSocket)
+			select {
+			case <-ctx.Done():
+				return
+			case port.incomingCh <- ddpIn:
+				// handed off to Run
 			}
 
 		default:
@@ -367,14 +407,27 @@ func (port *EtherTalkPort) Serve(ctx context.Context) {
 				"ethernet-dst", ethFrame.Dst,
 				"payload", ethFrame.Payload,
 			)
-
 		}
 	}
 }
 
 // Send sends a DDP packet out this port to the destination node.
+// If the destination address matches the router itself, it skips the network
+// and is added to incomingCh directly.
 // If pkt.DstNode = 0xFF, then the packet is broadcast.
 func (port *EtherTalkPort) Send(ctx context.Context, pkt *ddp.ExtPacket) error {
+	select {
+	case <-port.readyCh:
+		// continue below
+	default:
+		return errPortNotReady
+	}
+
+	if pkt.DstNet == port.myAddr.Network && pkt.DstNode == port.myAddr.Node {
+		port.incomingCh <- pkt
+		return nil
+	}
+
 	if pkt.DstNode == ddp.NodeBroadcast {
 		return port.send(ethertalk.AppleTalkBroadcast, pkt)
 	}
@@ -395,15 +448,15 @@ func (port *EtherTalkPort) RunAARP(ctx context.Context) (err error) {
 	return port.aarpMachine.Run(ctx)
 }
 
-// Broadcast broadcasts the DDP packet on this port.
-func (port *EtherTalkPort) Broadcast(pkt *ddp.ExtPacket) error {
-	return port.send(ethertalk.AppleTalkBroadcast, pkt)
-}
-
 // ZoneMulticast broadcasts the DDP packet to a zone multicast hwaddr.
 // The specific address used is computed from the zone name.
 func (port *EtherTalkPort) ZoneMulticast(zone string, pkt *ddp.ExtPacket) error {
-	return port.send(atalk.MulticastAddr(zone), pkt)
+	select {
+	case <-port.readyCh:
+		return port.send(atalk.MulticastAddr(zone), pkt)
+	default:
+		return errPortNotReady
+	}
 }
 
 // Forward is another name for Send.
@@ -452,11 +505,9 @@ func (port *EtherTalkPort) StatusCtx(ctx context.Context) context.Context {
 func (port *EtherTalkPort) send(dstEth ethernet.Addr, ddpOut *ddp.ExtPacket) error {
 	payload, err := ddpOut.Marshal()
 	frameOut := ethertalk.Packet{
-		EthHeader: ethertalk.EthHeader{
-			Dst:  dstEth,
-			Src:  port.ethernetAddr,
-			Size: ethertalk.LinkHeaderSize + ethertalk.SNAPProtoSize + uint16(len(payload)),
-		},
+		Dst:        dstEth,
+		Src:        port.ethernetAddr,
+		Size:       ethertalk.LinkHeaderSize + ethertalk.SNAPProtoSize + uint16(len(payload)),
 		LinkHeader: ethertalk.SNAP,
 		SNAPProto:  ethertalk.AppleTalkProto,
 		Payload:    payload,

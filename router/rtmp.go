@@ -25,6 +25,7 @@ import (
 	"drjosh.dev/jrouter/atalk/rtmp"
 	"drjosh.dev/jrouter/atalk/zip"
 	"drjosh.dev/jrouter/status"
+	"github.com/sfiera/multitalk/pkg/ethertalk"
 )
 
 // RTMPMachine implements RTMP on an AppleTalk network attached to the router.
@@ -69,7 +70,7 @@ func (port *EtherTalkPort) HandleRTMP(ctx context.Context, ddpIn *ddp.ExtPacket)
 		case rtmp.FunctionRDRSplitHorizon, rtmp.FunctionRDRComplete:
 			// Like the Data broadcast, but solicited by a request (RDR).
 			splitHorizon := req.Function == rtmp.FunctionRDRSplitHorizon
-			for _, dataPkt := range port.rtmpDataPackets(splitHorizon) {
+			for _, dataPkt := range port.rtmpDataPackets(ctx, splitHorizon) {
 				dataPktRaw, err := dataPkt.Marshal()
 				if err != nil {
 					return fmt.Errorf("marshal RTMP Data packet: %w", err)
@@ -111,6 +112,7 @@ func (port *EtherTalkPort) HandleRTMP(ctx context.Context, ddpIn *ddp.ExtPacket)
 		var noZones []ddp.Network
 		for _, nt := range dataPkt.NetworkTuples {
 			route, err := port.router.RouteTable.UpsertRoute(
+				ctx,
 				peer,
 				nt.Extended,
 				nt.RangeStart,
@@ -120,11 +122,8 @@ func (port *EtherTalkPort) HandleRTMP(ctx context.Context, ddpIn *ddp.ExtPacket)
 			if err != nil {
 				return fmt.Errorf("upsert EtherTalk route: %v", err)
 			}
-			// if len(port.router.RouteTable.byNetwork[nt.RangeStart].ZoneNames) == 0 {
-			// 	noZones = append(noZones, route.NetStart)
-			// }
 			if route.ZoneCount() == 0 {
-				noZones = append(noZones, route.NetStart)
+				noZones = append(noZones, route.NetStart())
 			}
 		}
 		if len(noZones) > 0 {
@@ -158,7 +157,8 @@ func (port *EtherTalkPort) HandleRTMP(ctx context.Context, ddpIn *ddp.ExtPacket)
 	return nil
 }
 
-// RunRTMP makes periodic RTMP Data broadcasts on this port.
+// RunRTMP makes periodic RTMP Data broadcasts on this port. It waits until the
+// port is ready (the DDP address is assigned / no longer tentative).
 func (port *EtherTalkPort) RunRTMP(ctx context.Context) (err error) {
 	ctx, setStatus, _ := status.AddSimpleItem(ctx, fmt.Sprintf("RTMP on %s", port.device))
 	defer func() {
@@ -167,8 +167,13 @@ func (port *EtherTalkPort) RunRTMP(ctx context.Context) (err error) {
 
 	setStatus("Awaiting DDP address assignment")
 
-	// Await local address assignment before doing anything
-	<-port.aarpMachine.Assigned()
+	// Await the port becoming ready before doing anything
+	select {
+	case <-port.readyCh:
+		// continue below
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 
 	setStatus("Starting broadcast loop")
 
@@ -188,15 +193,15 @@ func (port *EtherTalkPort) RunRTMP(ctx context.Context) (err error) {
 			// continue below
 		}
 		setStatus("Broadcasting RTMP Data")
-		if err := port.broadcastRTMPData(); err != nil {
+		if err := port.broadcastRTMPData(ctx); err != nil {
 			setStatus(fmt.Sprintf("Couldn't broadcast Data: %v", err))
 			port.logger.Error("RTMP: Couldn't broadcast Data", "error", err)
 		}
 	}
 }
 
-func (port *EtherTalkPort) broadcastRTMPData() error {
-	for _, dataPkt := range port.rtmpDataPackets(true) {
+func (port *EtherTalkPort) broadcastRTMPData(ctx context.Context) error {
+	for _, dataPkt := range port.rtmpDataPackets(ctx, true) {
 		dataPktRaw, err := dataPkt.Marshal()
 		if err != nil {
 			return fmt.Errorf("marshal Data packet: %v", err)
@@ -213,17 +218,17 @@ func (port *EtherTalkPort) broadcastRTMPData() error {
 			Data:      dataPktRaw,
 		}
 
-		if err := port.Broadcast(ddpPkt); err != nil {
+		if err := port.send(ethertalk.AppleTalkBroadcast, ddpPkt); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (port *EtherTalkPort) rtmpDataPackets(splitHorizon bool) []*rtmp.DataPacket {
+func (port *EtherTalkPort) rtmpDataPackets(ctx context.Context, splitHorizon bool) []*rtmp.DataPacket {
 	// Build up a slice of routing tuples.
 	var tuples []rtmp.NetworkTuple
-	for r := range port.router.RouteTable.BestRoutes {
+	for _, r := range port.router.RouteTable.BestRoutes(ctx) {
 		if r.Target == port {
 			// If the route is actually a direct connection to this port,
 			// don't include it.

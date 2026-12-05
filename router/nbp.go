@@ -71,7 +71,7 @@ func (port *EtherTalkPort) handleNBPBrRq(ctx context.Context, ddpIn *ddp.ExtPack
 	// 	tuple.Zone = port.DefaultZoneName
 	// }
 
-	routes := port.router.RouteTable.RoutesForZone(tuple.Zone)
+	routes := port.router.RouteTable.RoutesForZone(ctx, tuple.Zone)
 
 	for _, route := range routes {
 
@@ -141,7 +141,7 @@ func (port *EtherTalkPort) handleNBPBrRq(ctx context.Context, ddpIn *ddp.ExtPack
 			SrcNet:    ddpIn.SrcNet,
 			SrcNode:   ddpIn.SrcNode,
 			SrcSocket: ddpIn.SrcSocket,
-			DstNet:    route.NetStart,
+			DstNet:    route.NetStart(),
 			DstNode:   ddp.NodeAnyRouter,
 			DstSocket: ddp.SocketNBP,
 			Proto:     ddp.ProtoNBP,
