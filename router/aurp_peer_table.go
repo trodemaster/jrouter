@@ -23,7 +23,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
-	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -140,35 +139,39 @@ func (t *AURPPeerTable) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("peer %q not found", ipStr), http.StatusNotFound)
 		return
 	}
+	state := peer.dumpState()
+	state.ChatLog = peer.DumpChatLog()
 
-	if err := chatLogTmpl.Execute(w, peer); err != nil {
+	if err := chatLogTmpl.Execute(w, state); err != nil {
 		t.logger.Error("Executing chatlog template", "error", err)
 	}
 }
 
 func (t *AURPPeerTable) status(ctx context.Context) (any, error) {
-	var peerInfo []*AURPPeer
+	var states []*AURPPeerState
 	withRLock(&t.mu, func() {
-		peerInfo = slices.Collect(maps.Values(t.peersByIP))
+		for _, peer := range t.peersByIP {
+			states = append(states, peer.dumpState())
+		}
 	})
-	slices.SortFunc(peerInfo, func(pa, pb *AURPPeer) int {
+	slices.SortFunc(states, func(pa, pb *AURPPeerState) int {
 		return cmp.Or(
 			-cmp.Compare(
-				bool2Int(pa.ReceiverState() == ReceiverConnected),
-				bool2Int(pb.ReceiverState() == ReceiverConnected),
+				bool2Int(pa.ReceiverState == ReceiverConnected),
+				bool2Int(pb.ReceiverState == ReceiverConnected),
 			),
 			-cmp.Compare(
-				bool2Int(pa.SenderState() == SenderConnected),
-				bool2Int(pb.SenderState() == SenderConnected),
+				bool2Int(pa.SenderState == SenderConnected),
+				bool2Int(pb.SenderState == SenderConnected),
 			),
-			cmp.Compare(pa.ConfiguredAddr(), pb.ConfiguredAddr()),
+			cmp.Compare(pa.ConfiguredAddr, pb.ConfiguredAddr),
 			cmp.Compare(
-				binary.BigEndian.Uint32(pa.RemoteAddr()),
-				binary.BigEndian.Uint32(pb.RemoteAddr()),
+				binary.BigEndian.Uint32(pa.RemoteAddr),
+				binary.BigEndian.Uint32(pb.RemoteAddr),
 			),
 		)
 	})
-	return peerInfo, nil
+	return states, nil
 }
 
 // PeriodicallyAttemptConnections scans the peer table every 10 seconds looking
@@ -228,7 +231,10 @@ func (t *AURPPeerTable) reconnectPeer(ctx context.Context, logger *slog.Logger, 
 
 	// Did it resolve to the same address?
 	if peer.remoteAddr.Equal(raddr4) {
-		peer.reconnectCh <- struct{}{}
+		select {
+		case peer.reconnectCh <- struct{}{}:
+		default:
+		}
 		return nil
 	}
 
@@ -250,7 +256,10 @@ func (t *AURPPeerTable) reconnectPeer(ctx context.Context, logger *slog.Logger, 
 	peer.configuredAddr = ""
 
 	if newPeer.Running() {
-		newPeer.reconnectCh <- struct{}{}
+		select {
+		case peer.reconnectCh <- struct{}{}:
+		default:
+		}
 		return nil
 	}
 

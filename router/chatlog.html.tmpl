@@ -116,7 +116,7 @@
             <th>Received</th>
             <th>Sent</th>
         </tr></thead>
-        {{range .DumpChatLog}}<tr>
+        {{range .ChatLog}}<tr>
             <td><pre>{{.Timestamp.Format "15:04:05.999999"}}</pre></td>
             <td>{{if not .Sent}}<pre>{{.Packet}}</pre>{{end}}</td>
             <td>{{if .Sent}}<pre>{{.Packet}}</pre>{{end}}

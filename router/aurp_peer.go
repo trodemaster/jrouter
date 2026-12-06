@@ -47,6 +47,9 @@ var errDropPacket = errors.New("drop packet")
 
 // AURPPeer handles the peering with a peer AURP router.
 type AURPPeer struct {
+	// Route table (the peer will add/remove/update routes and zones)
+	RouteTable *RouteTable
+
 	// AURP-Tr state for producing packets.
 	Transport *aurp.Transport
 
@@ -67,9 +70,6 @@ type AURPPeer struct {
 
 	// Incoming packet channel.
 	receiveCh chan aurp.RoutingPacket
-
-	// Route table (the peer will add/remove/update routes and zones)
-	RouteTable *RouteTable
 
 	// Used to signal that the peer handler loop should attempt to reconnect.
 	reconnectCh chan struct{}
@@ -103,6 +103,57 @@ type AURPPeer struct {
 
 	// Other bits of internal state
 	lastRISent aurp.RoutingPacket
+}
+
+func (p *AURPPeer) dumpState() *AURPPeerState {
+	s := new(AURPPeerState)
+	p.addrMu.RLock()
+	s.ConfiguredAddr = p.configuredAddr
+	s.RemoteAddr = p.remoteAddr
+	p.addrMu.RUnlock()
+
+	p.stateMu.RLock()
+	s.Running = p.running
+	s.ReceiverState = p.rstate
+	s.SenderState = p.sstate
+	s.LastReconnect = p.lastReconnect
+	s.LastHeardFrom = p.lastHeardFrom
+	s.LastSend = p.lastSend
+	s.LastUpdate = p.lastUpdate
+	s.SendRetries = p.sendRetries
+	p.stateMu.RUnlock()
+
+	s.ReceiveChLen = len(p.receiveCh)
+	return s
+}
+
+// AURPPeerState is a snapshot of the internal state of a peer, for status page
+// purposes.
+type AURPPeerState struct {
+	ConfiguredAddr string
+	RemoteAddr     net.IP
+	Running        bool
+	ReceiverState  ReceiverState
+	SenderState    SenderState
+	LastReconnect  time.Time
+	LastHeardFrom  time.Time
+	LastSend       time.Time
+	LastUpdate     time.Time
+	SendRetries    int
+	ReceiveChLen   int
+	ChatLog        []ChatLogEntry // not set by dumpState
+}
+
+// ReceiverConnected returns a simple bool reflecting whether the receiver is
+// connected.
+func (s *AURPPeerState) ReceiverConnected() bool {
+	return s.ReceiverState != ReceiverUnconnected && s.ReceiverState != ReceiverWaitForOpenRsp
+}
+
+// SenderConnected returns a simple bool reflecting whether the sender is
+// connected.
+func (s *AURPPeerState) SenderConnected() bool {
+	return s.SenderState != SenderUnconnected && s.SenderState != SenderWaitForRDAck
 }
 
 // ChatLogEntry is a record of a packet either sent or received and a timestamp.
