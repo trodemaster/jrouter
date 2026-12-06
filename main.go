@@ -105,15 +105,16 @@ func main() {
 	defer udpConn.Close()
 	logger.Info("AURP: listening", "localaddr", udpConn.LocalAddr())
 
-	// ---------------------------- Ctrl-C handling ---------------------------
-	//
-	cctx, cancel := context.WithCancel(context.Background())
+	// Context that is cancelled after the waitgroup
+	outerCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// ---------------------------- Ctrl-C handling ---------------------------
+	//
 	// SIGTERM is what Docker sends the container process to let it clean up.
 	// Fortunately syscall.SIGTERM is defined even when GOOS=windows.
 	logger.Info("Press ^C or send SIGINT or SIGTERM to stop the router gracefully")
-	ctx, _ := signal.NotifyContext(cctx, os.Interrupt, syscall.SIGTERM)
+	ctx, _ := signal.NotifyContext(outerCtx, os.Interrupt, syscall.SIGTERM)
 
 	// -------------------------------- Router --------------------------------
 	//
@@ -124,6 +125,8 @@ func main() {
 		AURPPeers:  router.NewAURPPeerTable(ctx, logger),
 		Identity:   localDI,
 	}
+	// The route table shouldn't die on a signal, hence outerCtx.
+	go rooter.RouteTable.Run(outerCtx)
 
 	// --------------------------------- HTTP ---------------------------------
 	//
@@ -135,6 +138,8 @@ func main() {
 		http.Handle("/metrics", promhttp.Handler())
 		http.Handle("/", http.FileServerFS(status.StaticFiles))
 		go func() {
+			// If something blocks quitting, having the status server running
+			// could help identify the problem.
 			err := http.ListenAndServe(cfg.MonitoringAddr, nil)
 			logger.Error("http.ListenAndServe", "error", err)
 		}()
@@ -147,7 +152,7 @@ func main() {
 		os.Exit(1)
 	}
 	// Each port is created with its own pcap handle.
-	cleanup := createEtherTalkPorts(logger, rooter)
+	cleanup := createEtherTalkPorts(ctx, logger, rooter)
 	defer cleanup()
 
 	// -------------------------------- Peers ---------------------------------
@@ -171,8 +176,9 @@ func main() {
 		go etPort.RunRTMP(ctx)
 
 		// Start handling packets.
-		wg.Go(func() { etPort.Serve(ctx) })
-		wg.Go(func() { etPort.Outbox(ctx) })
+		wg.Go(func() { etPort.ReadPackets(ctx) })
+		wg.Go(func() { etPort.ProcessPackets(ctx) })
+		wg.Go(func() { etPort.SendPackets(ctx) })
 	}
 
 	// ------------------------------- Run AURP -------------------------------
@@ -213,7 +219,7 @@ func defaultDomainIdentifier(logger *slog.Logger) aurp.IPDomainIdentifier {
 	return nil
 }
 
-func createEtherTalkPorts(logger *slog.Logger, rooter *router.Router) (cleanup func()) {
+func createEtherTalkPorts(ctx context.Context, logger *slog.Logger, rooter *router.Router) (cleanup func()) {
 	var handles []*pcap.Handle
 	cleanup = func() {
 		for _, h := range handles {
@@ -255,6 +261,7 @@ func createEtherTalkPorts(logger *slog.Logger, rooter *router.Router) (cleanup f
 		zones.Insert(etcfg.ExtraZones...)
 
 		rooter.NewEtherTalkPort(
+			ctx,
 			etcfg.Device,
 			myHWAddr,
 			etcfg.NetStart,

@@ -20,7 +20,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"sync/atomic"
+	"sync"
 
 	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/internal/accio"
@@ -69,117 +69,141 @@ func parseTrHeader(p []byte) (TrHeader, []byte, error) {
 // Transport tracks local and remote domain identifiers, connection IDs, and
 // sequence numbers for use in a pair of one-way connections.
 type Transport struct {
+	// mu guards everything
+	mu sync.RWMutex
+
 	// LocalDI and RemoteDI are used for producing packets.
 	// When sending a packet, we use LocalDI as SourceDI and RemoteDI as
 	// DestinationDI.
 	// (When receiving a packet, we expect to see LocalDI as DestinationDI
 	// - but it might not be - and we expect to see RemoteDI as SourceDI.)
-	localDI, remoteDI atomic.Value // DomainIdentifier
+	localDI, remoteDI DomainIdentifier
 
 	// LocalConnID is used for packets sent in the role of data receiver.
-	localConnID atomic.Uint32 // uint16
+	localConnID uint16
 
 	// RemoteConnID is used for packets sent in the role of data sender. It
 	// changes when we receive a new Open-Req from the peer.
-	remoteConnID atomic.Uint32 // uint16
+	remoteConnID uint16
 
 	// LocalSeq is used for packets sent (as data sender). Received RI-Acks
 	// should match, otherwise packets went missing and we should either resend
 	// the last RI-Upd to the peer, or restart the sender connection.
-	localSeq atomic.Uint32 // uint16
+	localSeq uint16
 
 	// RemoteSeq is used to check RI-Upds received (remote is data sender).
 	// If an RI-Upd has a higher number than expected, intervening packets went
 	// missing and we should restart the receiver connection.
-	remoteSeq atomic.Uint32 // uint16
+	remoteSeq uint16
 }
 
 // NewTransport creates a new AURP-Tr transport.
 func NewTransport(localDI, remoteDI DomainIdentifier, localConnID, remoteConnID uint16) *Transport {
-	tr := &Transport{}
-	tr.localDI.Store(localDI)
-	tr.localConnID.Store(uint32(localConnID))
-	tr.SetRemoteDI(remoteDI)
-	tr.SetRemoteConnID(remoteConnID)
-	tr.ResetLocalSeq()
-	tr.ResetRemoteSeq()
+	tr := &Transport{
+		localDI:      localDI,
+		remoteDI:     remoteDI,
+		localConnID:  localConnID,
+		remoteConnID: remoteConnID,
+		localSeq:     1,
+		remoteSeq:    1,
+	}
 	return tr
 }
 
 // RemoteDI returns the domain identifier for the local side of the connection.
 func (tr *Transport) LocalDI() DomainIdentifier {
-	return nilToZero[DomainIdentifier](tr.localDI.Load())
+	tr.mu.RLock()
+	defer tr.mu.RUnlock()
+	return nilToZero[DomainIdentifier](tr.localDI)
 }
 
 // RemoteDI returns the domain identifier for the remote side of the connection.
 func (tr *Transport) RemoteDI() DomainIdentifier {
-	return nilToZero[DomainIdentifier](tr.remoteDI.Load())
+	tr.mu.RLock()
+	defer tr.mu.RUnlock()
+	return nilToZero[DomainIdentifier](tr.remoteDI)
 }
 
 // LocalConnID returns the connection ID to supply from this side.
 func (tr *Transport) LocalConnID() uint16 {
-	return uint16(tr.localConnID.Load())
+	tr.mu.RLock()
+	defer tr.mu.RUnlock()
+	return tr.localConnID
 }
 
 // RemoteConnID returns the connection ID supplied by the remote side.
 func (tr *Transport) RemoteConnID() uint16 {
-	return uint16(tr.remoteConnID.Load())
+	tr.mu.RLock()
+	defer tr.mu.RUnlock()
+	return tr.remoteConnID
 }
 
 // LocalSeq returns the sequence number for data sent by us.
 func (tr *Transport) LocalSeq() uint16 {
-	return uint16(tr.localSeq.Load())
+	tr.mu.RLock()
+	defer tr.mu.RUnlock()
+	return tr.localSeq
 }
 
 // RemoteSeq returns the expected sequence number for data sent by the remote.
 func (tr *Transport) RemoteSeq() uint16 {
-	return uint16(tr.remoteSeq.Load())
+	tr.mu.RLock()
+	defer tr.mu.RUnlock()
+	return tr.remoteSeq
 }
 
 // SetRemoteDI updates the domain identifier for the remote side.
 func (tr *Transport) SetRemoteDI(di DomainIdentifier) {
-	tr.remoteDI.Store(di)
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.remoteDI = di
 }
 
-// SetRemoteConnID updates the connection ID.
+// SetRemoteConnID updates the connection ID and resets the local sequence
+// number to 1.
 func (tr *Transport) SetRemoteConnID(id uint16) {
-	tr.remoteConnID.Store(uint32(id))
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.remoteConnID = id
+	tr.localSeq = 1
 }
 
 // ResetLocalSeq resets the sequence number back to 1.
 func (tr *Transport) ResetLocalSeq() {
-	tr.localSeq.Store(1)
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.localSeq = 1
 }
 
 // ResetRemoteSeq resets the expected sequence number back to 1.
 func (tr *Transport) ResetRemoteSeq() {
-	tr.remoteSeq.Store(1)
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.remoteSeq = 1
 }
 
 // IncLocalConnID increments the local connection ID. It avoids 0, which is
-// reserved.
+// reserved. It also resets the remote sequence number to 1.
 func (tr *Transport) IncLocalConnID() {
-	incAtomic(&tr.localConnID)
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.localConnID = Succ(tr.localConnID)
+	tr.remoteSeq = 1
 }
 
 // IncLocalSeq increments the sequence number. It avoids 0, which is reserved.
 func (tr *Transport) IncLocalSeq() {
-	incAtomic(&tr.localSeq)
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.localSeq = Succ(tr.localSeq)
 }
 
 // IncRemoteSeq increments the expected sequence number. It avoids 0, which is
 // reserved.
 func (tr *Transport) IncRemoteSeq() {
-	incAtomic(&tr.remoteSeq)
-}
-
-func incAtomic(a *atomic.Uint32) {
-	for {
-		n := uint16(a.Load())
-		if a.CompareAndSwap(uint32(n), uint32(Succ(n))) {
-			break
-		}
-	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.remoteSeq = Succ(tr.remoteSeq)
 }
 
 // domainHeader returns a new domain header suitable for sending a packet.

@@ -109,7 +109,7 @@ func (r *Router) AURPInput(ctx context.Context, logger *slog.Logger, wg *sync.Wa
 			// It's AURP routing data.
 			// Pass the packet to the goroutine in charge of this peer.
 			select {
-			case peer.ReceiveCh <- tpkt:
+			case peer.receiveCh <- tpkt:
 				// That's it for us.
 
 			case <-ctx.Done():
@@ -134,6 +134,7 @@ func (r *Router) AURPInput(ctx context.Context, logger *slog.Logger, wg *sync.Wa
 			// 	ddpIn.DstNet, ddpIn.DstNode, ddpIn.DstSocket,
 			// 	ddpIn.Proto, len(ddpIn.Data)))
 
+			// TODO: disabled for testing putting all the packets through the port
 			// Is it addressed to me?
 			var localPort *EtherTalkPort
 			for _, port := range r.Ports {
@@ -142,16 +143,25 @@ func (r *Router) AURPInput(ctx context.Context, logger *slog.Logger, wg *sync.Wa
 					break
 				}
 			}
-			if ddpIn.DstNode == ddp.NodeAnyRouter && localPort != nil {
-				// Is it NBP? FwdReq needs translating.
-				if ddpIn.DstSocket != ddp.SocketNBP {
+			if localPort != nil && ddpIn.DstNode == ddp.NodeAnyRouter {
+				switch ddpIn.DstSocket {
+				case ddp.SocketAEP:
+					// We should respond to pings received over AURP.
+					if err := r.HandleAEP(ctx, ddpIn); err != nil {
+						logger.Error("AEP/DDP/AURP handling", "error", err)
+					}
+
+				case ddp.SocketNBP:
+					// Is it NBP? FwdReq needs translating.
+					// It's NBP, specifically it should be a FwdReq
+					if err := r.HandleNBPFromAURP(ctx, ddpIn); err != nil {
+						logger.Error("NBP/DDP/AURP handling", "error", err)
+					}
+
+				default:
 					logger.Debug("DDP/AURP: I don't have anything 'listening' on that socket", "dst-socket", ddpIn.DstSocket)
-					continue
 				}
-				// It's NBP, specifically it should be a FwdReq
-				if err := r.HandleNBPFromAURP(ctx, ddpIn); err != nil {
-					logger.Error("NBP/DDP/AURP handling", "error", err)
-				}
+
 				continue
 			}
 
