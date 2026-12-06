@@ -69,7 +69,7 @@ func (a *ZIAccumulator) Done() bool {
 // zone names is complete.
 func (rt *RouteTable) SetZones(ctx context.Context, target RouteTarget, netStart ddp.Network, zones Set[string]) error {
 	ret := make(chan error)
-	rt.commands <- setZonesCmd{
+	rt.commands <- rtCmdSetZones{
 		target:   target,
 		netStart: netStart,
 		zones:    zones,
@@ -135,7 +135,7 @@ func (rt *RouteTable) ZonesForNetworks(networks []ddp.Network) map[ddp.Network][
 // NBP BrRq.
 func (rt *RouteTable) RoutesForZone(ctx context.Context, zone string) []*Route {
 	ret := make(chan []*Route, 1)
-	rt.commands <- routesForZoneCmd{
+	rt.commands <- rtCmdRoutesForZone{
 		zone: zone,
 		ret:  ret,
 	}
@@ -168,7 +168,7 @@ func (rt *RouteTable) routesForZone(zone string) []*Route {
 // GetZoneList function.
 func (rt *RouteTable) AllZoneNames(ctx context.Context) []string {
 	ret := make(chan []string, 1)
-	rt.commands <- allZoneNamesCmd{ret: ret}
+	rt.commands <- rtCmdAllZoneNames{ret: ret}
 	return waitRecv(ctx, ret)
 }
 

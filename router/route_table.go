@@ -65,7 +65,7 @@ type RouteTable struct {
 
 	// commands holds incoming operations on the below data structures,
 	// performed serially by Run.
-	commands chan command
+	commands chan routeTableCommand
 
 	// networks is a list of networks. Each network has a list of references to
 	// the routes that reach that network (sorted by distance), and conversely,
@@ -93,7 +93,7 @@ type RouteTable struct {
 // NewRouteTable initialises a new empty route table.
 func NewRouteTable(ctx context.Context) *RouteTable {
 	rt := &RouteTable{
-		commands:     make(chan command, 64), // these should be cleared quickly!
+		commands:     make(chan routeTableCommand, 64), // these should be cleared quickly!
 		byKey:        map[routeKey]*Route{},
 		byTarget:     map[RouteTarget]Set[*Route]{},
 		netsRCByZone: map[string]map[ddp.Network]int{},
@@ -142,39 +142,39 @@ func (rt *RouteTable) Run(ctx context.Context) {
 			// slog.Info("Handling command", "command", reflect.TypeOf(cmd).String())
 			setStatus(fmt.Sprintf("Handling command %T...", cmd))
 			switch cmd := cmd.(type) {
-			case upsertRouteCmd:
+			case rtCmdUpsertRoute:
 				waitSend(ctx, cmd.ret, rt.upsertRoute(cmd))
 
-			case setDistanceCmd:
+			case rtCmdSetDistance:
 				waitSend(ctx, cmd.ret, rt.updateDistance(cmd.target, cmd.netStart, cmd.distance))
 
-			case setZonesCmd:
+			case rtCmdSetZones:
 				waitSend(ctx, cmd.ret, rt.setZones(cmd.target, cmd.netStart, cmd.zones))
 
-			case deleteRouteCmd:
+			case rtCmdDeleteRoute:
 				waitSend(ctx, cmd.ret, rt.deleteRoute(cmd.target, cmd.netStart))
 
-			case deleteTargetCmd:
+			case rtCmdDeleteTarget:
 				rt.deleteTarget(cmd.target)
 				close(cmd.done)
 
-			case dumpCmd:
+			case rtCmdDump:
 				waitSend(ctx, cmd.ret, slices.Collect(maps.Values(rt.byKey)))
 
-			case routesForZoneCmd:
+			case rtCmdRoutesForZone:
 				waitSend(ctx, cmd.ret, rt.routesForZone(cmd.zone))
 
-			case allZoneNamesCmd:
+			case rtCmdAllZoneNames:
 				waitSend(ctx, cmd.ret, rt.allZoneNames())
 
-			case bestRoutesCmd:
+			case rtCmdBestRoutes:
 				waitSend(ctx, cmd.ret, rt.bestRoutes())
 
-			case addObserverCmd:
+			case rtCmdAddObserver:
 				rt.observers.Insert(cmd.observer)
 				close(cmd.done)
 
-			case removeObserverCmd:
+			case rtCmdRemoveObserver:
 				delete(rt.observers, cmd.observer)
 				close(cmd.done)
 
@@ -189,7 +189,7 @@ func (rt *RouteTable) Run(ctx context.Context) {
 // AddObserver adds a route table observer.
 func (rt *RouteTable) AddObserver(ctx context.Context, obs RouteTableObserver) {
 	done := make(chan struct{})
-	rt.commands <- addObserverCmd{
+	rt.commands <- rtCmdAddObserver{
 		observer: obs,
 		done:     done,
 	}
@@ -199,7 +199,7 @@ func (rt *RouteTable) AddObserver(ctx context.Context, obs RouteTableObserver) {
 // RemoveObserver removes a route table observer.
 func (rt *RouteTable) RemoveObserver(ctx context.Context, obs RouteTableObserver) {
 	done := make(chan struct{})
-	rt.commands <- removeObserverCmd{
+	rt.commands <- rtCmdRemoveObserver{
 		observer: obs,
 		done:     done,
 	}
@@ -209,7 +209,7 @@ func (rt *RouteTable) RemoveObserver(ctx context.Context, obs RouteTableObserver
 // Dump returns all routes in the table.
 func (rt *RouteTable) Dump(ctx context.Context) []*Route {
 	ret := make(chan []*Route, 1)
-	rt.commands <- dumpCmd{
+	rt.commands <- rtCmdDump{
 		ret: ret,
 	}
 	return waitRecv(ctx, ret)
@@ -286,7 +286,7 @@ func (rt *RouteTable) Lookup(n ddp.Network) *Route {
 // DeleteTarget deletes the route target and all its routes.
 func (rt *RouteTable) DeleteTarget(ctx context.Context, target RouteTarget) {
 	done := make(chan struct{})
-	rt.commands <- deleteTargetCmd{
+	rt.commands <- rtCmdDeleteTarget{
 		target: target,
 		done:   done,
 	}
@@ -334,7 +334,7 @@ func (rt *RouteTable) deleteTarget(target RouteTarget) {
 // DeleteRoute deletes the route specified by the (target, netStart) tuple.
 func (rt *RouteTable) DeleteRoute(ctx context.Context, target RouteTarget, netStart ddp.Network) error {
 	ret := make(chan error, 1)
-	rt.commands <- deleteRouteCmd{
+	rt.commands <- rtCmdDeleteRoute{
 		target:   target,
 		netStart: netStart,
 		ret:      ret,
@@ -388,7 +388,7 @@ func (rt *RouteTable) UpdateDistance(ctx context.Context, target RouteTarget, ne
 	}
 
 	ret := make(chan error, 1)
-	rt.commands <- setDistanceCmd{
+	rt.commands <- rtCmdSetDistance{
 		target:   target,
 		netStart: netStart,
 		distance: distance,
@@ -427,7 +427,7 @@ func (rt *RouteTable) UpsertRoute(ctx context.Context, target RouteTarget, exten
 	}
 
 	ret := make(chan upsertRouteCmdResult, 1)
-	rt.commands <- upsertRouteCmd{
+	rt.commands <- rtCmdUpsertRoute{
 		target:   target,
 		extended: extended,
 		netStart: netStart,
@@ -443,7 +443,7 @@ func (rt *RouteTable) UpsertRoute(ctx context.Context, target RouteTarget, exten
 	}
 }
 
-func (rt *RouteTable) upsertRoute(cmd upsertRouteCmd) upsertRouteCmdResult {
+func (rt *RouteTable) upsertRoute(cmd rtCmdUpsertRoute) upsertRouteCmdResult {
 	oldBest := rt.Lookup(cmd.netStart).Clone()
 
 	nw, err := rt.loadOrCreateNetwork(cmd.netStart, cmd.netEnd, cmd.extended)
@@ -542,7 +542,7 @@ func (rt *RouteTable) informObservers(oldBest, newBest *Route) {
 // BestRoutes returns the best route per network, where they exist.
 func (rt *RouteTable) BestRoutes(ctx context.Context) []*Route {
 	ret := make(chan []*Route, 1)
-	rt.commands <- bestRoutesCmd{ret: ret}
+	rt.commands <- rtCmdBestRoutes{ret: ret}
 	return waitRecv(ctx, ret)
 }
 
@@ -586,25 +586,25 @@ type network struct {
 	routes           []*Route
 }
 
-// command is satisfied by all internal commands.
-type command interface {
+// routeTableCommand is satisfied by all internal commands.
+type routeTableCommand interface {
 	tagCommand()
 }
 
-func (upsertRouteCmd) tagCommand()    {}
-func (setDistanceCmd) tagCommand()    {}
-func (setZonesCmd) tagCommand()       {}
-func (deleteRouteCmd) tagCommand()    {}
-func (deleteTargetCmd) tagCommand()   {}
-func (dumpCmd) tagCommand()           {}
-func (routesForZoneCmd) tagCommand()  {}
-func (allZoneNamesCmd) tagCommand()   {}
-func (bestRoutesCmd) tagCommand()     {}
-func (addObserverCmd) tagCommand()    {}
-func (removeObserverCmd) tagCommand() {}
+func (rtCmdUpsertRoute) tagCommand()    {}
+func (rtCmdSetDistance) tagCommand()    {}
+func (rtCmdSetZones) tagCommand()       {}
+func (rtCmdDeleteRoute) tagCommand()    {}
+func (rtCmdDeleteTarget) tagCommand()   {}
+func (rtCmdDump) tagCommand()           {}
+func (rtCmdRoutesForZone) tagCommand()  {}
+func (rtCmdAllZoneNames) tagCommand()   {}
+func (rtCmdBestRoutes) tagCommand()     {}
+func (rtCmdAddObserver) tagCommand()    {}
+func (rtCmdRemoveObserver) tagCommand() {}
 
-// upsertRouteCmd is sent to create or update a route.
-type upsertRouteCmd struct {
+// rtCmdUpsertRoute is sent to create or update a route.
+type rtCmdUpsertRoute struct {
 	target           RouteTarget
 	netStart, netEnd ddp.Network
 	extended         bool
@@ -612,72 +612,72 @@ type upsertRouteCmd struct {
 	ret              chan<- upsertRouteCmdResult
 }
 
-// upsertRouteCmdResult is the result of an upsertRouteCmd.
+// upsertRouteCmdResult is the result of an rtCmdUpsertRoute.
 type upsertRouteCmdResult struct {
 	route *Route
 	err   error
 }
 
-// setDistanceCmd is sent to update a route's distance.
-type setDistanceCmd struct {
+// rtCmdSetDistance is sent to update a route's distance.
+type rtCmdSetDistance struct {
 	target   RouteTarget
 	netStart ddp.Network
 	distance uint8
 	ret      chan<- error
 }
 
-// setZonesCmd is sent to update a route's zones.
-type setZonesCmd struct {
+// rtCmdSetZones is sent to update a route's zones.
+type rtCmdSetZones struct {
 	target   RouteTarget
 	netStart ddp.Network
 	zones    Set[string]
 	ret      chan<- error
 }
 
-// deleteRouteCmd is sent to delete a route.
-type deleteRouteCmd struct {
+// rtCmdDeleteRoute is sent to delete a route.
+type rtCmdDeleteRoute struct {
 	target   RouteTarget
 	netStart ddp.Network
 	ret      chan<- error
 }
 
-// deleteTargetCmd is sent to delete all routes associated with a target.
-type deleteTargetCmd struct {
+// rtCmdDeleteTarget is sent to delete all routes associated with a target.
+type rtCmdDeleteTarget struct {
 	target   RouteTarget
 	netStart ddp.Network
 	done     chan<- struct{}
 }
 
-// dumpCmd is sent to retrieve a dump of all routes in the table.
-type dumpCmd struct {
+// rtCmdDump is sent to retrieve a dump of all routes in the table.
+type rtCmdDump struct {
 	ret chan<- []*Route
 }
 
-// routesForZoneCmd is sent to retrieve best routes advertising a particular
+// rtCmdRoutesForZone is sent to retrieve best routes advertising a particular
 // zone.
-type routesForZoneCmd struct {
+type rtCmdRoutesForZone struct {
 	zone string
 	ret  chan<- []*Route
 }
 
-// allZoneNamesCmd is sent to retrieve a list of all routable zone names.
-type allZoneNamesCmd struct {
+// rtCmdAllZoneNames is sent to retrieve a list of all routable zone names.
+type rtCmdAllZoneNames struct {
 	ret chan<- []string
 }
 
-// bestRoutesCmd is sent to retrieve all best routes.
-type bestRoutesCmd struct {
+// rtCmdBestRoutes is sent to retrieve all best routes.
+type rtCmdBestRoutes struct {
 	ret chan<- []*Route
 }
 
-// addObserverCmd is sent to register an observer.
-type addObserverCmd struct {
+// rtCmdAddObserver is sent to register an observer.
+type rtCmdAddObserver struct {
 	observer RouteTableObserver
 	done     chan<- struct{}
 }
 
 // addObserverCmd is sent to unregister an observer.
-type removeObserverCmd struct {
+type rtCmdRemoveObserver struct {
 	observer RouteTableObserver
 	done     chan<- struct{}
 }
