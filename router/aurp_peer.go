@@ -56,18 +56,6 @@ type AURPPeer struct {
 	// Connection to reply to packets on.
 	udpConn *net.UDPConn
 
-	// addrMu guards configuredAddr and remoteAddr
-	addrMu sync.RWMutex
-
-	// The string that appeared in the config file / peer list file.
-	// May be empty if this peer was not configured (it connected to us, with
-	// open_peering enabled).
-	configuredAddr string
-
-	// The resolved address of the peer.
-	// NOTE: The UDP port is always assumed to be 387.
-	remoteAddr net.IP
-
 	// Incoming packet channel.
 	receiveCh chan aurp.RoutingPacket
 
@@ -85,63 +73,48 @@ type AURPPeer struct {
 	// The logger.
 	logger *slog.Logger
 
-	// The internal states below are only set within the Handle loop, but can
+	// The internal state below are only set within the Handle loop, but can
 	// be read concurrently from outside (e.g. status, metrics).
-	stateMu       sync.RWMutex
-	running       bool
-	rstate        ReceiverState
-	sstate        SenderState
-	lastReconnect time.Time
-	lastHeardFrom time.Time
-	lastSend      time.Time // TODO: clarify use of lastSend / sendRetries
-	lastUpdate    time.Time
-	sendRetries   int
-
-	// Used for debugging AURP conversations.
-	chatLogMu sync.RWMutex
-	chatLog   []ChatLogEntry
+	stateMu sync.RWMutex
+	state   AURPPeerState
 
 	// Other bits of internal state
 	lastRISent aurp.RoutingPacket
 }
 
 func (p *AURPPeer) dumpState() *AURPPeerState {
-	s := new(AURPPeerState)
-	p.addrMu.RLock()
-	s.ConfiguredAddr = p.configuredAddr
-	s.RemoteAddr = p.remoteAddr
-	p.addrMu.RUnlock()
-
 	p.stateMu.RLock()
-	s.Running = p.running
-	s.ReceiverState = p.rstate
-	s.SenderState = p.sstate
-	s.LastReconnect = p.lastReconnect
-	s.LastHeardFrom = p.lastHeardFrom
-	s.LastSend = p.lastSend
-	s.LastUpdate = p.lastUpdate
-	s.SendRetries = p.sendRetries
+	s := p.state
 	p.stateMu.RUnlock()
 
 	s.ReceiveChLen = len(p.receiveCh)
-	return s
+	return &s
 }
 
-// AURPPeerState is a snapshot of the internal state of a peer, for status page
-// purposes.
+// AURPPeerState represents the internal state of a peer.
 type AURPPeerState struct {
+	// The string that appeared in the config file / peer list file.
+	// May be empty if this peer was not configured (it connected to us, with
+	// open_peering enabled).
 	ConfiguredAddr string
-	RemoteAddr     net.IP
-	Running        bool
-	ReceiverState  ReceiverState
-	SenderState    SenderState
-	LastReconnect  time.Time
-	LastHeardFrom  time.Time
-	LastSend       time.Time
-	LastUpdate     time.Time
-	SendRetries    int
-	ReceiveChLen   int
-	ChatLog        []ChatLogEntry // not set by dumpState
+
+	// The resolved address of the peer.
+	// NOTE: The UDP port is always assumed to be 387.
+	RemoteAddr net.IP
+
+	Running       bool
+	ReceiverState ReceiverState
+	SenderState   SenderState
+	LastReconnect time.Time
+	LastHeardFrom time.Time
+	LastSend      time.Time
+	LastUpdate    time.Time
+	SendRetries   int
+
+	ReceiveChLen int // only set in dumpState, not used within Handle
+
+	// Used for debugging AURP conversations.
+	ChatLog []ChatLogEntry
 }
 
 // ReceiverConnected returns a simple bool reflecting whether the receiver is
@@ -227,45 +200,45 @@ func (p *AURPPeer) RouteTargetKey() string {
 func (p *AURPPeer) Class() TargetClass { return TargetClassAURPPeer }
 
 func (p *AURPPeer) String() string {
-	p.addrMu.RLock()
-	defer p.addrMu.RUnlock()
-	return p.remoteAddr.String()
+	p.stateMu.RLock()
+	defer p.stateMu.RUnlock()
+	return p.state.RemoteAddr.String()
 }
 
 // ConfiguredAddr returns the "configured" address for the peer, which could be
 // a DNS name or a raw address.
 func (p *AURPPeer) ConfiguredAddr() string {
-	p.addrMu.RLock()
-	defer p.addrMu.RUnlock()
-	return p.configuredAddr
+	p.stateMu.RLock()
+	defer p.stateMu.RUnlock()
+	return p.state.ConfiguredAddr
 }
 
 // RemoteAddr returns the resolved IPv4 address of the peer.
 func (p *AURPPeer) RemoteAddr() net.IP {
-	p.addrMu.RLock()
-	defer p.addrMu.RUnlock()
-	return slices.Clone(p.remoteAddr)
+	p.stateMu.RLock()
+	defer p.stateMu.RUnlock()
+	return slices.Clone(p.state.RemoteAddr)
 }
 
 // Running reports whether the handler loop is running.
 func (p *AURPPeer) Running() bool {
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
-	return p.running
+	return p.state.Running
 }
 
 // ReceiverState returns the current route-data receiver state.
 func (p *AURPPeer) ReceiverState() ReceiverState {
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
-	return p.rstate
+	return p.state.ReceiverState
 }
 
 // SenderState returns the current route-data sender state.
 func (p *AURPPeer) SenderState() SenderState {
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
-	return p.sstate
+	return p.state.SenderState
 }
 
 // ReceiverConnected returns a simple bool reflecting whether the receiver is
@@ -286,21 +259,21 @@ func (p *AURPPeer) SenderConnected() bool {
 func (p *AURPPeer) LastReconnect() time.Time {
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
-	return p.lastReconnect
+	return p.state.LastReconnect
 }
 
 // LastHeardFromAgo returns the time of the last packet received from this peer.
 func (p *AURPPeer) LastHeardFrom() time.Time {
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
-	return p.lastHeardFrom
+	return p.state.LastHeardFrom
 }
 
 // LastSendAgo returns the time of the last packet sent to this peer.
 func (p *AURPPeer) LastSend() time.Time {
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
-	return p.lastSend
+	return p.state.LastSend
 }
 
 // LastUpdateAgo returns the time of the last (route) update received from the
@@ -308,7 +281,7 @@ func (p *AURPPeer) LastSend() time.Time {
 func (p *AURPPeer) LastUpdate() time.Time {
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
-	return p.lastUpdate
+	return p.state.LastUpdate
 }
 
 // SendRetries returns the number of send-retries for the last route update
@@ -316,7 +289,7 @@ func (p *AURPPeer) LastUpdate() time.Time {
 func (p *AURPPeer) SendRetries() int {
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
-	return p.sendRetries
+	return p.state.SendRetries
 }
 
 // ReceiveChLen returns len(p.ReceiveCh).
@@ -324,28 +297,20 @@ func (p *AURPPeer) ReceiveChLen() int {
 	return len(p.receiveCh)
 }
 
-// DumpChatLog returns the "chat log" for this peer: the AURP conversation.
-// It only includes routing packets, and not encapsulated AppleTalk.
-func (p *AURPPeer) DumpChatLog() []ChatLogEntry {
-	p.chatLogMu.RLock()
-	defer p.chatLogMu.RUnlock()
-	return slices.Clone(p.chatLog)
-}
-
 // Handle handles incoming packets, maintains the connections, and runs periodic
 // tasks for this peer. It is safe to call multiple times concurrently - only
 // one will run.
 func (p *AURPPeer) Handle(ctx context.Context) {
 	p.stateMu.Lock()
-	if p.running {
+	if p.state.Running {
 		p.stateMu.Unlock()
-		p.logger.Debug("AURP: handle loop for peer already running", "raddr", p.RemoteAddr())
+		p.logger.Debug("AURP: handle loop for peer already running", "raddr", p.state.RemoteAddr)
 		return
 	}
-	p.running = true
+	p.state.Running = true
 	p.stateMu.Unlock()
 	defer withLock(&p.stateMu, func() {
-		p.running = false
+		p.state.Running = false
 	})
 
 	// Stop listening to events if the goroutine exits
@@ -355,11 +320,11 @@ func (p *AURPPeer) Handle(ctx context.Context) {
 	now := time.Now()
 
 	withLock(&p.stateMu, func() {
-		p.lastReconnect = now
-		p.lastHeardFrom = now
-		p.lastSend = now // TODO: clarify use of lastSend / sendRetries
-		p.lastUpdate = now
-		p.sendRetries = 0
+		p.state.LastReconnect = now
+		p.state.LastHeardFrom = now
+		p.state.LastSend = now // TODO: clarify use of lastSend / sendRetries
+		p.state.LastUpdate = now
+		p.state.SendRetries = 0
 	})
 
 	rticker := time.Tick(1 * time.Second)
@@ -372,7 +337,7 @@ func (p *AURPPeer) Handle(ctx context.Context) {
 	}
 
 	withLock(&p.stateMu, func() {
-		p.rstate = ReceiverWaitForOpenRsp
+		p.state.ReceiverState = ReceiverWaitForOpenRsp
 	})
 
 	for {
@@ -399,10 +364,10 @@ func (p *AURPPeer) Handle(ctx context.Context) {
 				return
 			}
 			withLock(&p.stateMu, func() {
-				p.lastReconnect = now
-				p.lastSend = now
-				p.sendRetries = 0
-				p.rstate = ReceiverWaitForOpenRsp
+				p.state.LastReconnect = now
+				p.state.LastSend = now
+				p.state.SendRetries = 0
+				p.state.ReceiverState = ReceiverWaitForOpenRsp
 			})
 
 		case <-rticker:
@@ -441,8 +406,8 @@ func (p *AURPPeer) rtickerTasks(ctx context.Context) error {
 			return err
 		}
 		withLock(&p.stateMu, func() {
-			p.sendRetries++
-			p.lastSend = time.Now()
+			p.state.SendRetries++
+			p.state.LastSend = time.Now()
 		})
 
 	case ReceiverConnected:
@@ -455,9 +420,9 @@ func (p *AURPPeer) rtickerTasks(ctx context.Context) error {
 			return err
 		}
 		withLock(&p.stateMu, func() {
-			p.sendRetries = 0
-			p.lastSend = time.Now()
-			p.rstate = ReceiverWaitForTickleAck
+			p.state.SendRetries = 0
+			p.state.LastSend = time.Now()
+			p.state.ReceiverState = ReceiverWaitForTickleAck
 		})
 
 	case ReceiverWaitForTickleAck:
@@ -476,8 +441,8 @@ func (p *AURPPeer) rtickerTasks(ctx context.Context) error {
 			return err
 		}
 		withLock(&p.stateMu, func() {
-			p.sendRetries++
-			p.lastSend = time.Now()
+			p.state.SendRetries++
+			p.state.LastSend = time.Now()
 			// still in Wait For Tickle-Ack
 		})
 
@@ -499,8 +464,8 @@ func (p *AURPPeer) rtickerTasks(ctx context.Context) error {
 			return err
 		}
 		withLock(&p.stateMu, func() {
-			p.sendRetries++
-			p.lastSend = time.Now()
+			p.state.SendRetries++
+			p.state.LastSend = time.Now()
 			// still in Wait For RI-Rsp
 		})
 
@@ -521,9 +486,9 @@ func (p *AURPPeer) rtickerTasks(ctx context.Context) error {
 				return err
 			}
 			withLock(&p.stateMu, func() {
-				p.sendRetries++
-				p.lastSend = time.Now()
-				p.sstate = SenderWaitForRIUpdAck
+				p.state.SendRetries++
+				p.state.LastSend = time.Now()
+				p.state.SenderState = SenderWaitForRIUpdAck
 			})
 		}
 	}
@@ -561,8 +526,8 @@ func (p *AURPPeer) stickerTasks(ctx context.Context) error {
 			return err
 		}
 		withLock(&p.stateMu, func() {
-			p.lastUpdate = time.Now()
-			p.sstate = SenderWaitForRIUpdAck
+			p.state.LastUpdate = time.Now()
+			p.state.SenderState = SenderWaitForRIUpdAck
 		})
 
 	case SenderWaitForRIRspAck, SenderWaitForRIUpdAck:
@@ -574,15 +539,15 @@ func (p *AURPPeer) stickerTasks(ctx context.Context) error {
 			break
 		}
 		p.stateMu.Lock()
-		if p.sendRetries >= sendRetryLimit {
+		if p.state.SendRetries >= sendRetryLimit {
 			p.logger.Warn("AURP Peer: Send retry limit reached, closing connection")
-			p.sstate = SenderUnconnected
+			p.state.SenderState = SenderUnconnected
 			p.RouteTable.RemoveObserver(ctx, p)
 			p.stateMu.Unlock()
 			break
 		}
-		p.sendRetries++
-		p.lastSend = time.Now()
+		p.state.SendRetries++
+		p.state.LastSend = time.Now()
 		p.stateMu.Unlock()
 		if _, err := p.send(p.lastRISent); err != nil {
 			p.logger.Error("AURP Peer: Couldn't re-send", "last-RI-sent-type", reflect.TypeOf(p.lastRISent), "error", err)
@@ -591,11 +556,11 @@ func (p *AURPPeer) stickerTasks(ctx context.Context) error {
 
 	case SenderWaitForRDAck:
 		p.stateMu.Lock()
-		if time.Since(p.lastSend) <= sendRetryTimer {
+		if time.Since(p.state.LastSend) <= sendRetryTimer {
 			p.stateMu.Unlock()
 			break
 		}
-		p.sstate = SenderUnconnected
+		p.state.SenderState = SenderUnconnected
 		p.stateMu.Unlock()
 		p.RouteTable.RemoveObserver(ctx, p)
 	}
@@ -605,7 +570,7 @@ func (p *AURPPeer) stickerTasks(ctx context.Context) error {
 
 func (p *AURPPeer) handlePacket(ctx context.Context, pkt aurp.RoutingPacket) error {
 	withLock(&p.stateMu, func() {
-		p.lastHeardFrom = time.Now()
+		p.state.LastHeardFrom = time.Now()
 	})
 
 	p.addToChatLog(pkt, false /* received */)
@@ -722,7 +687,7 @@ func (p *AURPPeer) handleOpenReq(ctx context.Context, logger *slog.Logger, pkt *
 	if orsp.RateOrErrCode >= 0 {
 		// Data sender is successfully in connected state
 		p.stateMu.Lock()
-		p.sstate = SenderConnected
+		p.state.SenderState = SenderConnected
 		p.stateMu.Unlock()
 		p.RouteTable.AddObserver(ctx, p)
 	}
@@ -734,9 +699,9 @@ func (p *AURPPeer) handleOpenReq(ctx context.Context, logger *slog.Logger, pkt *
 			return err
 		}
 		withLock(&p.stateMu, func() {
-			p.sendRetries = 0
-			p.lastSend = time.Now()
-			p.rstate = ReceiverWaitForOpenRsp
+			p.state.SendRetries = 0
+			p.state.LastSend = time.Now()
+			p.state.ReceiverState = ReceiverWaitForOpenRsp
 		})
 	}
 
@@ -771,8 +736,8 @@ func (p *AURPPeer) handleOpenRsp(logger *slog.Logger, pkt *aurp.OpenRspPacket) e
 		return err
 	}
 	withLock(&p.stateMu, func() {
-		p.sendRetries = 0
-		p.rstate = ReceiverWaitForRIRsp
+		p.state.SendRetries = 0
+		p.state.ReceiverState = ReceiverWaitForRIRsp
 	})
 	p.Transport.ResetRemoteSeq()
 
@@ -826,7 +791,7 @@ func (p *AURPPeer) handleRIReq(ctx context.Context, logger *slog.Logger, pkt *au
 		return err
 	}
 	withLock(&p.stateMu, func() {
-		p.sstate = SenderWaitForRIRspAck
+		p.state.SenderState = SenderWaitForRIRspAck
 	})
 
 	return nil
@@ -890,7 +855,7 @@ func (p *AURPPeer) handleRIRsp(ctx context.Context, logger *slog.Logger, pkt *au
 	if pkt.Flags&aurp.RoutingFlagLast != 0 {
 		// No longer waiting for an RI-Rsp
 		withLock(&p.stateMu, func() {
-			p.rstate = ReceiverConnected
+			p.state.ReceiverState = ReceiverConnected
 		})
 	}
 	p.Transport.IncRemoteSeq()
@@ -935,8 +900,8 @@ func (p *AURPPeer) handleRIAck(ctx context.Context, logger *slog.Logger, pkt *au
 	}
 
 	withLock(&p.stateMu, func() {
-		p.sstate = SenderConnected
-		p.sendRetries = 0
+		p.state.SenderState = SenderConnected
+		p.state.SendRetries = 0
 	})
 	p.RouteTable.AddObserver(ctx, p)
 
@@ -978,9 +943,9 @@ func (p *AURPPeer) handleRIAck(ctx context.Context, logger *slog.Logger, pkt *au
 			return err
 		}
 		withLock(&p.stateMu, func() {
-			p.sendRetries = 0
-			p.lastSend = time.Now()
-			p.rstate = ReceiverWaitForOpenRsp
+			p.state.SendRetries = 0
+			p.state.LastSend = time.Now()
+			p.state.ReceiverState = ReceiverWaitForOpenRsp
 		})
 	}
 	return nil
@@ -1010,7 +975,7 @@ func (p *AURPPeer) handleRIUpd(ctx context.Context, logger *slog.Logger, pkt *au
 			logger.Error("AURP Peer: Couldn't send RI-Req", "error", err)
 		}
 		withLock(&p.stateMu, func() {
-			p.rstate = ReceiverWaitForOpenRsp
+			p.state.ReceiverState = ReceiverWaitForOpenRsp
 		})
 		// restart the receiving sequence
 		p.Transport.ResetRemoteSeq()
@@ -1309,7 +1274,7 @@ func (p *AURPPeer) handleTickleAck(logger *slog.Logger, pkt *aurp.TickleAckPacke
 		logger.Warn("AURP Peer: Received Tickle-Ack but was not waiting for one")
 	}
 	withLock(&p.stateMu, func() {
-		p.rstate = ReceiverConnected
+		p.state.ReceiverState = ReceiverConnected
 	})
 	return nil
 }
@@ -1401,8 +1366,8 @@ func (p *AURPPeer) checkRemoteConnID(logger *slog.Logger, trheader *aurp.TrHeade
 }
 
 /*
-func (p *AURPPeer) setRState(rstate ReceiverState) { p.rstate.Store(int32(rstate)) }
-func (p *AURPPeer) setSState(sstate SenderState)   { p.sstate.Store(int32(sstate)) }
+func (p *AURPPeer) setRState(rstate ReceiverState) { p.state.ReceiverState.Store(int32(rstate)) }
+func (p *AURPPeer) setSState(sstate SenderState)   { p.state.SenderState.Store(int32(sstate)) }
 */
 
 func (p *AURPPeer) disconnectReceiver() {
@@ -1412,14 +1377,14 @@ func (p *AURPPeer) disconnectReceiver() {
 	// the data sender." Hence, IncLocalConnID.
 	p.Transport.IncLocalConnID()
 	withLock(&p.stateMu, func() {
-		p.rstate = ReceiverUnconnected
+		p.state.ReceiverState = ReceiverUnconnected
 	})
 }
 
 func (p *AURPPeer) disconnectSender() {
 	p.Transport.SetRemoteConnID(0)
 	withLock(&p.stateMu, func() {
-		p.sstate = SenderUnconnected
+		p.state.SenderState = SenderUnconnected
 	})
 }
 
@@ -1450,14 +1415,14 @@ func (p *AURPPeer) send(pkt aurp.Packet) (int, error) {
 
 func (p *AURPPeer) addToChatLog(pkt aurp.RoutingPacket, sent bool) {
 	now := time.Now()
-	p.chatLogMu.Lock()
-	defer p.chatLogMu.Unlock()
-	p.chatLog = append(p.chatLog, ChatLogEntry{
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	p.state.ChatLog = append(p.state.ChatLog, ChatLogEntry{
 		Packet:    pkt,
 		Sent:      sent,
 		Timestamp: now,
 	})
-	p.chatLog = p.chatLog[max(0, len(p.chatLog)-chatLogLimit):]
+	p.state.ChatLog = p.state.ChatLog[max(0, len(p.state.ChatLog)-chatLogLimit):]
 }
 
 type ReceiverState int32

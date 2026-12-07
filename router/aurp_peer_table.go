@@ -92,12 +92,15 @@ func (t *AURPPeerTable) LookupOrCreate(
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	peer := &AURPPeer{
-		Transport:      aurp.NewTransport(localDI, remoteDI, t.nextConnID, 0),
-		udpConn:        udpConn,
-		configuredAddr: peerAddr,
-		remoteAddr:     raddr,
-		receiveCh:      make(chan aurp.RoutingPacket, 1024),
-		RouteTable:     routes,
+		Transport:  aurp.NewTransport(localDI, remoteDI, t.nextConnID, 0),
+		udpConn:    udpConn,
+		receiveCh:  make(chan aurp.RoutingPacket, 1024),
+		RouteTable: routes,
+
+		state: AURPPeerState{
+			ConfiguredAddr: peerAddr,
+			RemoteAddr:     raddr,
+		},
 
 		logger:      logger.With("raddr", raddr, "remote-di", remoteDI.String()),
 		reconnectCh: make(chan struct{}, 1),
@@ -140,7 +143,6 @@ func (t *AURPPeerTable) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := peer.dumpState()
-	state.ChatLog = peer.DumpChatLog()
 
 	if err := chatLogTmpl.Execute(w, state); err != nil {
 		t.logger.Error("Executing chatlog template", "error", err)
@@ -211,26 +213,26 @@ func (t *AURPPeerTable) PeriodicallyAttemptConnections(ctx context.Context, logg
 }
 
 func (t *AURPPeerTable) reconnectPeer(ctx context.Context, logger *slog.Logger, wg *sync.WaitGroup, peer *AURPPeer) error {
-	peer.addrMu.Lock()
-	defer peer.addrMu.Unlock()
-	if peer.configuredAddr == "" {
+	peer.stateMu.Lock()
+	defer peer.stateMu.Unlock()
+	if peer.state.ConfiguredAddr == "" {
 		return nil
 	}
 
-	raddr, err := net.ResolveIPAddr("ip4", peer.configuredAddr)
+	raddr, err := net.ResolveIPAddr("ip4", peer.state.ConfiguredAddr)
 	if err != nil {
-		logger.Warn("Couldn't resolve UDP address, skipping", "configured-addr", peer.configuredAddr, "error", err)
+		logger.Warn("Couldn't resolve UDP address, skipping", "configured-addr", peer.state.ConfiguredAddr, "error", err)
 		return nil
 	}
-	logger.Debug("AURP Peer: resolved address", "configured-addr", peer.configuredAddr, "raddr", raddr)
+	logger.Debug("AURP Peer: resolved address", "configured-addr", peer.state.ConfiguredAddr, "raddr", raddr)
 	raddr4 := raddr.IP.To4()
 	if raddr4 == nil {
-		logger.Warn("Resolved peer address is not an IPv4 address, skipping", "configured-addr", peer.configuredAddr, "raddr", raddr)
+		logger.Warn("Resolved peer address is not an IPv4 address, skipping", "configured-addr", peer.state.ConfiguredAddr, "raddr", raddr)
 		return nil
 	}
 
 	// Did it resolve to the same address?
-	if peer.remoteAddr.Equal(raddr4) {
+	if peer.state.RemoteAddr.Equal(raddr4) {
 		select {
 		case peer.reconnectCh <- struct{}{}:
 		default:
@@ -242,7 +244,7 @@ func (t *AURPPeerTable) reconnectPeer(ctx context.Context, logger *slog.Logger, 
 	newPeer, err := t.LookupOrCreate(ctx, logger,
 		peer.RouteTable,
 		peer.udpConn,
-		peer.configuredAddr,
+		peer.state.ConfiguredAddr,
 		raddr4,
 		peer.Transport.LocalDI(),
 		peer.Transport.RemoteDI(),
@@ -252,8 +254,8 @@ func (t *AURPPeerTable) reconnectPeer(ctx context.Context, logger *slog.Logger, 
 	}
 
 	// Make the new peer the "configured" peer.
-	newPeer.configuredAddr = peer.configuredAddr
-	peer.configuredAddr = ""
+	newPeer.state.ConfiguredAddr = peer.state.ConfiguredAddr
+	peer.state.ConfiguredAddr = ""
 
 	if newPeer.Running() {
 		select {
