@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"drjosh.dev/jrouter/atalk"
 	"github.com/sfiera/multitalk/pkg/ddp"
@@ -33,6 +34,9 @@ const (
 	ExtHeaderSize     = 13
 	ExtHeaderPartSize = ExtHeaderSize - 4 // 9
 	MaxDataSize       = 586
+
+	MaxRouteAge      = 10 * time.Minute // TODO: confirm
+	MaxRouteDistance = 15
 )
 
 // Aliased types so that multitalk/ddp need not also be imported by callers.

@@ -23,6 +23,8 @@ import (
 
 	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/aurp"
+	"drjosh.dev/jrouter/router/aurptab"
+	"drjosh.dev/jrouter/router/rtab"
 )
 
 // Router implements the core routing logic.
@@ -35,17 +37,17 @@ type Router struct {
 	Identity aurp.IPDomainIdentifier // resolved from configuration or default
 
 	// Dynamic information
-	RouteTable *RouteTable
+	RouteTable *rtab.RouteTable
 	Ports      []*EtherTalkPort
-	AURPPeers  *AURPPeerTable
+	AURPPeers  *aurptab.AURPPeerTable
 }
 
 // Forward increments the hop count, then outputs the packet in the direction
 // of the destination.
 func (rtr *Router) Forward(ctx context.Context, ddpOut *ddp.ExtPacket) error {
 	// Check and adjust the Hop Count
-	if ddpOut.HopCount >= maxRouteDistance {
-		return fmt.Errorf("hop count exceeded limit (%d >= %d)", ddpOut.HopCount, maxRouteDistance)
+	if ddpOut.HopCount >= ddp.MaxRouteDistance {
+		return fmt.Errorf("hop count exceeded limit (%d >= %d)", ddpOut.HopCount, ddp.MaxRouteDistance)
 	}
 	ddpOut.HopCount++
 

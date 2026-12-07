@@ -14,9 +14,16 @@
    limitations under the License.
 */
 
-package router
+package aurptab
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"context"
+	"time"
+
+	"drjosh.dev/jrouter/internal/mutil"
+	"drjosh.dev/jrouter/router/aurppeer"
+	"github.com/prometheus/client_golang/prometheus"
+)
 
 var (
 	aurpPeerReceiverConnectedDesc = prometheus.NewDesc(
@@ -74,17 +81,24 @@ func (t *AURPPeerTable) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (t *AURPPeerTable) Collect(ch chan<- prometheus.Metric) {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	for _, p := range t.peersByIP {
+	var states []*aurppeer.AURPPeerState
+	mutil.WithRLock(&t.mu, func() {
+		ctx, canc := context.WithTimeout(context.TODO(), 100*time.Millisecond)
+		defer canc()
+		for _, peer := range t.peersByIP {
+			states = append(states, peer.DumpState(ctx))
+		}
+	})
+
+	for _, s := range states {
 		rconn, sconn := 0, 0
-		if p.ReceiverConnected() {
+		if s.ReceiverConnected() {
 			rconn = 1
 		}
-		if p.SenderConnected() {
+		if s.SenderConnected() {
 			sconn = 1
 		}
-		raddr := p.RemoteAddr().String()
+		raddr := s.RemoteAddr.String()
 		ch <- prometheus.MustNewConstMetric(
 			aurpPeerReceiverConnectedDesc,
 			prometheus.GaugeValue,
@@ -100,31 +114,31 @@ func (t *AURPPeerTable) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(
 			aurpPeerSendRetriesDesc,
 			prometheus.GaugeValue,
-			float64(p.SendRetries()),
+			float64(s.SendRetries),
 			raddr,
 		)
 		ch <- prometheus.MustNewConstMetric(
 			aurpPeerLastHeardFromDesc,
 			prometheus.GaugeValue,
-			float64(p.LastHeardFrom().Unix()),
+			float64(s.LastHeardFrom.Unix()),
 			raddr,
 		)
 		ch <- prometheus.MustNewConstMetric(
 			aurpPeerLastReconnectDesc,
 			prometheus.GaugeValue,
-			float64(p.LastReconnect().Unix()),
+			float64(s.LastReconnect.Unix()),
 			raddr,
 		)
 		ch <- prometheus.MustNewConstMetric(
 			aurpPeerLastSendDesc,
 			prometheus.GaugeValue,
-			float64(p.LastSend().Unix()),
+			float64(s.LastSend.Unix()),
 			raddr,
 		)
 		ch <- prometheus.MustNewConstMetric(
 			aurpPeerLastUpdateDesc,
 			prometheus.GaugeValue,
-			float64(p.LastUpdate().Unix()),
+			float64(s.LastUpdate.Unix()),
 			raddr,
 		)
 	}

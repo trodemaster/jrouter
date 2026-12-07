@@ -19,6 +19,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -33,8 +34,11 @@ import (
 	"time"
 
 	"drjosh.dev/jrouter/aurp"
+	"drjosh.dev/jrouter/internal/set"
 	"drjosh.dev/jrouter/meta"
 	"drjosh.dev/jrouter/router"
+	"drjosh.dev/jrouter/router/aurptab"
+	"drjosh.dev/jrouter/router/rtab"
 	"drjosh.dev/jrouter/status"
 
 	"github.com/google/gopacket/pcap"
@@ -116,16 +120,23 @@ func main() {
 	logger.Info("Press ^C or send SIGINT or SIGTERM to stop the router gracefully")
 	ctx, _ := signal.NotifyContext(outerCtx, os.Interrupt, syscall.SIGTERM)
 
+	// --------------------------- Exit when ready! ---------------------------
+	// main blocks on this waitgroup before exiting the program
+	//
+	wg := new(sync.WaitGroup)
+
 	// -------------------------------- Router --------------------------------
 	//
+	routes := rtab.NewRouteTable(ctx)
 	rooter := &router.Router{
 		Logger:     logger,
 		Config:     cfg,
-		RouteTable: router.NewRouteTable(ctx),
-		AURPPeers:  router.NewAURPPeerTable(ctx, logger),
+		RouteTable: routes,
+		AURPPeers:  aurptab.NewAURPPeerTable(ctx, logger, udpConn, wg, routes, localDI),
 		Identity:   localDI,
 	}
-	// The route table shouldn't die on a signal, hence outerCtx.
+	// The route table needs to remain responsive while other goroutines clean
+	// up, hence outerCtx.
 	go rooter.RouteTable.Run(outerCtx)
 
 	// --------------------------------- HTTP ---------------------------------
@@ -159,12 +170,7 @@ func main() {
 	// Fetch the peer list from the URL (if configured), then resolve them all
 	// to IPv4 addresses.
 	fetchPeerListURL(logger, rooter)
-	resolvePeerHostnames(ctx, logger, rooter, udpConn)
-
-	// -------------------------- Run all the things! -------------------------
-	// main blocks on this waitgroup before exiting the program
-	//
-	wg := new(sync.WaitGroup)
+	createPeers(ctx, logger, wg, rooter)
 
 	// -------------------------- Run EtherTalk ports -------------------------
 	//
@@ -187,11 +193,12 @@ func main() {
 	wg.Go(func() { rooter.AURPInput(ctx, logger, wg, udpConn) })
 	wg.Go(func() { rooter.AURPPeers.PeriodicallyAttemptConnections(ctx, logger, wg) })
 
-	// Among other things, peer handlers send outbound Open-Reqs, initiating
-	// outbound connections.
-	rooter.AURPPeers.RunAll(ctx, wg)
+	// Enable all the peer handles, initiating outbound connections and
+	// accepting inbound connections.
+	rooter.AURPPeers.EnableAll(ctx)
 
-	// Block until the various goroutines have all returned.
+	// Block until the various goroutines have all returned, to let them
+	// clean up (e.g. send RD messages to connected peers).
 	wg.Wait()
 }
 
@@ -257,7 +264,7 @@ func createEtherTalkPorts(ctx context.Context, logger *slog.Logger, rooter *rout
 			os.Exit(1)
 		}
 
-		zones := router.MakeSet(etcfg.DefaultZoneName)
+		zones := set.MakeSet(etcfg.DefaultZoneName)
 		zones.Insert(etcfg.ExtraZones...)
 
 		rooter.NewEtherTalkPort(
@@ -280,75 +287,70 @@ func fetchPeerListURL(logger *slog.Logger, rooter *router.Router) {
 	}
 	logger.Info("Fetching peer list", "peerlist-url", rooter.Config.PeerListURL)
 	existing := len(rooter.Config.Peers)
-	func() {
-		resp, err := http.Get(rooter.Config.PeerListURL)
-		if err != nil {
-			logger.Error("Couldn't fetch peer list", "error", err)
-			os.Exit(1)
-		}
-		defer resp.Body.Close()
+	resp, err := http.Get(rooter.Config.PeerListURL)
+	if err != nil {
+		logger.Error("Couldn't fetch peer list", "error", err)
+		os.Exit(1)
+	}
+	defer resp.Body.Close()
 
-		sc := bufio.NewScanner(resp.Body)
-		for sc.Scan() {
-			p := strings.TrimSpace(sc.Text())
-			if p == "" {
-				continue
-			}
-			rooter.Config.Peers = append(rooter.Config.Peers, p)
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		p := strings.TrimSpace(sc.Text())
+		if p == "" {
+			continue
 		}
-		if err := sc.Err(); err != nil {
-			logger.Error("Couldn't scan peer list response", "peerlist-url", rooter.Config.PeerListURL, "error", err)
-			os.Exit(1)
-		}
-	}()
+		rooter.Config.Peers = append(rooter.Config.Peers, p)
+	}
+	if err := sc.Err(); err != nil {
+		logger.Error("Couldn't scan peer list response", "peerlist-url", rooter.Config.PeerListURL, "error", err)
+		os.Exit(1)
+	}
 	logger.Info("Fetched list", "length", len(rooter.Config.Peers)-existing)
 }
 
-// resolvePeerHostnames resolves all the configured peer hostnames to IP
-// addresses.
-func resolvePeerHostnames(ctx context.Context, logger *slog.Logger, rooter *router.Router, udpConn *net.UDPConn) {
+// createPeers creates peers for all the configured peer hostnames/addresses.
+func createPeers(ctx context.Context, logger *slog.Logger, wg *sync.WaitGroup, rooter *router.Router) {
 	// Resolve peers concurrently, to speed things up.
 	var resolverWG sync.WaitGroup
 	peerCh := make(chan string)
 	for range runtime.GOMAXPROCS(0) {
 		resolverWG.Go(func() {
 			for {
-				var peerStr string
+				var confAddr string
 				select {
 				case <-ctx.Done():
 					return
 
-				case peerStr = <-peerCh:
+				case confAddr = <-peerCh:
 					// continue below
 				}
 
-				if peerStr == "" {
+				if confAddr == "" {
 					return // channel is closed
 				}
 
-				raddr, err := net.ResolveIPAddr("ip4", peerStr)
-				if err != nil {
+				_, err := rooter.AURPPeers.LookupOrCreate(
+					ctx,
+					logger,
+					wg,
+					confAddr,
+					true,  /* from config */
+					nil,   /* remote DI not yet known */
+					false, /* start disabled; wait until local routes are established */
+				)
+				switch {
+				case errors.Is(err, aurptab.ErrResolutionFailure):
 					logger.Warn("Couldn't resolve address, skipping", "error", err)
-					continue
-				}
-				logger.Debug("Resolved address", "configured-addr", peerStr, "raddr", raddr)
 
-				// Conversion using To4 is necessary so that peers don't all collide in
-				// the peersByIP map.
-				raddr4 := raddr.IP.To4()
-				if raddr4 == nil {
-					logger.Warn("Resolved peer address is not an IPv4 address, skipping", "configured-addr", peerStr, "raddr", raddr)
-					continue
-				}
+				case errors.Is(err, aurptab.ErrNotIPv4):
+					logger.Warn("Resolved peer address is not an IPv4 address, skipping", "error", err)
 
-				if raddr4.Equal(net.IP(rooter.Identity)) {
-					logger.Debug("Not adding self as peer", "configured-addr", peerStr, "raddr", raddr)
-					continue
-				}
+				case errors.Is(err, aurptab.ErrLoopback):
+					logger.Warn("Resolved peer address is our address (I'm not connecting to myself!), skipping", "error", err)
 
-				if _, err := rooter.AURPPeers.LookupOrCreate(ctx, logger, rooter.RouteTable, udpConn, peerStr, raddr4, rooter.Identity, nil); err != nil {
-					logger.Warn("AURP: peer create", "error", err)
-					continue
+				case err != nil:
+					logger.Error("AURP: unknown peer creation error", "error", err)
 				}
 			}
 		})

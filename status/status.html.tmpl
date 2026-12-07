@@ -2,7 +2,7 @@
     {{- range $title, $item := . -}}
     <details open>
         <summary>{{$title}}</summary>
-        <div class="itemdata">{{$item.Eval $.Ctx}}</div>
+        <div class="itemdata">{{$item.Eval ctx}}</div>
         <div class="subitems">{{template "render_items" $item.Items}}</div>
     </details>
     {{- end -}}

@@ -14,7 +14,7 @@
    limitations under the License.
 */
 
-package router
+package rtab
 
 import (
 	"cmp"
@@ -26,6 +26,9 @@ import (
 	"time"
 
 	"drjosh.dev/jrouter/atalk/ddp"
+	"drjosh.dev/jrouter/internal/chutil"
+	"drjosh.dev/jrouter/internal/mutil"
+	"drjosh.dev/jrouter/internal/set"
 	"drjosh.dev/jrouter/status"
 )
 
@@ -76,7 +79,7 @@ type RouteTable struct {
 	byKey map[routeKey]*Route
 
 	// byTarget groups routes by target.
-	byTarget map[RouteTarget]Set[*Route]
+	byTarget map[RouteTarget]set.Set[*Route]
 
 	// netsRCByZone provides a reverse mapping of zone names to networks.
 	// A zone can be present in multiple networks.
@@ -87,7 +90,7 @@ type RouteTable struct {
 	netsRCByZone map[string]map[ddp.Network]int
 
 	// observers can observe changes to routing information.
-	observers Set[RouteTableObserver]
+	observers set.Set[RouteTableObserver]
 }
 
 // NewRouteTable initialises a new empty route table.
@@ -95,19 +98,23 @@ func NewRouteTable(ctx context.Context) *RouteTable {
 	rt := &RouteTable{
 		commands:     make(chan routeTableCommand, 64), // these should be cleared quickly!
 		byKey:        map[routeKey]*Route{},
-		byTarget:     map[RouteTarget]Set[*Route]{},
+		byTarget:     map[RouteTarget]set.Set[*Route]{},
 		netsRCByZone: map[string]map[ddp.Network]int{},
-		observers:    Set[RouteTableObserver]{},
+		observers:    set.Set[RouteTableObserver]{},
 	}
 
-	status.AddItem(ctx, "Routing table", routingTableTemplate, func(context.Context) (any, error) {
-		rs := rt.Dump(ctx)
-		slices.SortFunc(rs, func(ra, rb *Route) int {
-			return cmp.Compare(ra.NetStart(), rb.NetStart())
-		})
-		return rs, nil
-	})
+	status.AddItem(ctx, "Routing table", routingTableTemplate, rt.status)
 	return rt
+}
+
+func (rt *RouteTable) status(ctx context.Context) (any, error) {
+	// ctx, canc := context.WithTimeout(ctx, 100*time.Millisecond)
+	// defer canc()
+	rs := rt.Dump(ctx)
+	slices.SortFunc(rs, func(ra, rb *Route) int {
+		return cmp.Compare(ra.NetStart(), rb.NetStart())
+	})
+	return rs, nil
 }
 
 // Run "runs" the route table, including periodic maintenance tasks.
@@ -132,43 +139,43 @@ func (rt *RouteTable) Run(ctx context.Context) {
 				case TargetClassAppleTalkPeer:
 					for r := range rs {
 						if r.Expired() {
-							rt.deleteRoute(r.Target, r.network.NetStart)
+							rt.deleteRoute(ctx, r.Target, r.network.NetStart)
 						}
 					}
 				}
 			}
 
 		case cmd := <-rt.commands:
-			// slog.Info("Handling command", "command", reflect.TypeOf(cmd).String())
+			// slog.Info("RouteTable command received", "command", reflect.TypeOf(cmd).String())
 			setStatus(fmt.Sprintf("Handling command %T...", cmd))
 			switch cmd := cmd.(type) {
 			case rtCmdUpsertRoute:
-				waitSend(ctx, cmd.ret, rt.upsertRoute(cmd))
+				chutil.Send(ctx, cmd.ret, rt.upsertRoute(ctx, cmd))
 
 			case rtCmdSetDistance:
-				waitSend(ctx, cmd.ret, rt.updateDistance(cmd.target, cmd.netStart, cmd.distance))
+				chutil.Send(ctx, cmd.ret, rt.updateDistance(ctx, cmd.target, cmd.netStart, cmd.distance))
 
 			case rtCmdSetZones:
-				waitSend(ctx, cmd.ret, rt.setZones(cmd.target, cmd.netStart, cmd.zones))
+				chutil.Send(ctx, cmd.ret, rt.setZones(ctx, cmd.target, cmd.netStart, cmd.zones))
 
 			case rtCmdDeleteRoute:
-				waitSend(ctx, cmd.ret, rt.deleteRoute(cmd.target, cmd.netStart))
+				chutil.Send(ctx, cmd.ret, rt.deleteRoute(ctx, cmd.target, cmd.netStart))
 
 			case rtCmdDeleteTarget:
-				rt.deleteTarget(cmd.target)
+				rt.deleteTarget(ctx, cmd.target)
 				close(cmd.done)
 
 			case rtCmdDump:
-				waitSend(ctx, cmd.ret, slices.Collect(maps.Values(rt.byKey)))
+				chutil.Send(ctx, cmd.ret, slices.Collect(maps.Values(rt.byKey)))
 
 			case rtCmdRoutesForZone:
-				waitSend(ctx, cmd.ret, rt.routesForZone(cmd.zone))
+				chutil.Send(ctx, cmd.ret, rt.routesForZone(cmd.zone))
 
 			case rtCmdAllZoneNames:
-				waitSend(ctx, cmd.ret, rt.allZoneNames())
+				chutil.Send(ctx, cmd.ret, rt.allZoneNames())
 
 			case rtCmdBestRoutes:
-				waitSend(ctx, cmd.ret, rt.bestRoutes())
+				chutil.Send(ctx, cmd.ret, rt.bestRoutes())
 
 			case rtCmdAddObserver:
 				rt.observers.Insert(cmd.observer)
@@ -181,7 +188,9 @@ func (rt *RouteTable) Run(ctx context.Context) {
 			default:
 				panic(fmt.Sprintf("unimplemented internal command %T", cmd))
 			}
-			// slog.Info("Handled command", "command", reflect.TypeOf(cmd).String())
+
+			setStatus(fmt.Sprintf("Handled command %T!", cmd))
+			// slog.Info("RouteTable: command completed", "command", reflect.TypeOf(cmd).String())
 		}
 	}
 }
@@ -193,7 +202,7 @@ func (rt *RouteTable) AddObserver(ctx context.Context, obs RouteTableObserver) {
 		observer: obs,
 		done:     done,
 	}
-	wait0(ctx, done)
+	chutil.Wait(ctx, done)
 }
 
 // RemoveObserver removes a route table observer.
@@ -203,7 +212,7 @@ func (rt *RouteTable) RemoveObserver(ctx context.Context, obs RouteTableObserver
 		observer: obs,
 		done:     done,
 	}
-	wait0(ctx, done)
+	chutil.Wait(ctx, done)
 }
 
 // Dump returns all routes in the table.
@@ -212,7 +221,7 @@ func (rt *RouteTable) Dump(ctx context.Context) []*Route {
 	rt.commands <- rtCmdDump{
 		ret: ret,
 	}
-	return waitRecv(ctx, ret)
+	return chutil.Recv(ctx, ret)
 }
 
 // loadOrCreateNetwork looks for an existing network with a matching number
@@ -290,10 +299,10 @@ func (rt *RouteTable) DeleteTarget(ctx context.Context, target RouteTarget) {
 		target: target,
 		done:   done,
 	}
-	wait0(ctx, done)
+	chutil.Wait(ctx, done)
 }
 
-func (rt *RouteTable) deleteTarget(target RouteTarget) {
+func (rt *RouteTable) deleteTarget(ctx context.Context, target RouteTarget) {
 	// Record the old best route for each network touched.
 	oldBests := make(map[*network]*Route)
 
@@ -314,7 +323,7 @@ func (rt *RouteTable) deleteTarget(target RouteTarget) {
 			netStart: netStart,
 		})
 
-		withRLock(&route.mu, func() {
+		mutil.WithRLock(&route.mu, func() {
 			// Decrement the reference counts for the zone/network pairs.
 			for z := range route.zones {
 				rt.netsByZoneRelease(z, netStart)
@@ -327,7 +336,7 @@ func (rt *RouteTable) deleteTarget(target RouteTarget) {
 		nw.routes = slices.DeleteFunc(nw.routes, func(r *Route) bool {
 			return r.Target == target
 		})
-		rt.informObservers(oldBest, rt.updateBest(nw))
+		rt.informObservers(ctx, oldBest, rt.updateBest(nw))
 	}
 }
 
@@ -339,10 +348,10 @@ func (rt *RouteTable) DeleteRoute(ctx context.Context, target RouteTarget, netSt
 		netStart: netStart,
 		ret:      ret,
 	}
-	return waitErr(ctx, ret)
+	return chutil.RecvErr(ctx, ret)
 }
 
-func (rt *RouteTable) deleteRoute(target RouteTarget, netStart ddp.Network) error {
+func (rt *RouteTable) deleteRoute(ctx context.Context, target RouteTarget, netStart ddp.Network) error {
 	oldBest := rt.Lookup(netStart).Clone()
 
 	// Find and delete the route
@@ -364,7 +373,7 @@ func (rt *RouteTable) deleteRoute(target RouteTarget, netStart ddp.Network) erro
 		}
 	}
 
-	withRLock(&route.mu, func() {
+	mutil.WithRLock(&route.mu, func() {
 		// Decrement the reference counts for the zone/network pairs.
 		for z := range route.zones {
 			rt.netsByZoneRelease(z, route.network.NetStart)
@@ -377,14 +386,14 @@ func (rt *RouteTable) deleteRoute(target RouteTarget, netStart ddp.Network) erro
 	})
 
 	// Update the best route for the network
-	rt.informObservers(oldBest, rt.updateBest(route.network))
+	rt.informObservers(ctx, oldBest, rt.updateBest(route.network))
 	return nil
 }
 
 // UpdateDistance updates the distance for an existing route.
 func (rt *RouteTable) UpdateDistance(ctx context.Context, target RouteTarget, netStart ddp.Network, distance uint8) error {
-	if distance > maxRouteDistance {
-		return fmt.Errorf("route distance too high (%d > %d)", distance, maxRouteDistance)
+	if distance > ddp.MaxRouteDistance {
+		return fmt.Errorf("route distance too high (%d > %d)", distance, ddp.MaxRouteDistance)
 	}
 
 	ret := make(chan error, 1)
@@ -394,23 +403,23 @@ func (rt *RouteTable) UpdateDistance(ctx context.Context, target RouteTarget, ne
 		distance: distance,
 		ret:      ret,
 	}
-	return waitErr(ctx, ret)
+	return chutil.RecvErr(ctx, ret)
 }
 
-func (rt *RouteTable) updateDistance(target RouteTarget, netStart ddp.Network, distance uint8) error {
+func (rt *RouteTable) updateDistance(ctx context.Context, target RouteTarget, netStart ddp.Network, distance uint8) error {
 	oldBest := rt.Lookup(netStart).Clone()
 
 	route := rt.byKey[routeKey{target: target, netStart: netStart}]
 	if route == nil {
 		return fmt.Errorf("route (%v,%d) not found", target, netStart)
 	}
-	withLock(&route.mu, func() {
+	mutil.WithLock(&route.mu, func() {
 		route.distance = distance
 		route.lastSeen = time.Now()
 	})
 
 	// That may have updated the best route for the network, so update.
-	rt.informObservers(oldBest, rt.updateBest(route.network))
+	rt.informObservers(ctx, oldBest, rt.updateBest(route.network))
 	return nil
 }
 
@@ -422,8 +431,8 @@ func (rt *RouteTable) UpsertRoute(ctx context.Context, target RouteTarget, exten
 	if netStart != netEnd && !extended {
 		return nil, fmt.Errorf("invalid network range [%d, %d] for nonextended network", netStart, netEnd)
 	}
-	if distance > maxRouteDistance {
-		return nil, fmt.Errorf("route distance too high (%d > %d)", distance, maxRouteDistance)
+	if distance > ddp.MaxRouteDistance {
+		return nil, fmt.Errorf("route distance too high (%d > %d)", distance, ddp.MaxRouteDistance)
 	}
 
 	ret := make(chan upsertRouteCmdResult, 1)
@@ -443,7 +452,7 @@ func (rt *RouteTable) UpsertRoute(ctx context.Context, target RouteTarget, exten
 	}
 }
 
-func (rt *RouteTable) upsertRoute(cmd rtCmdUpsertRoute) upsertRouteCmdResult {
+func (rt *RouteTable) upsertRoute(ctx context.Context, cmd rtCmdUpsertRoute) upsertRouteCmdResult {
 	oldBest := rt.Lookup(cmd.netStart).Clone()
 
 	nw, err := rt.loadOrCreateNetwork(cmd.netStart, cmd.netEnd, cmd.extended)
@@ -469,7 +478,7 @@ func (rt *RouteTable) upsertRoute(cmd rtCmdUpsertRoute) upsertRouteCmdResult {
 		}
 		rt.byKey[key] = route
 	} else {
-		withLock(&route.mu, func() {
+		mutil.WithLock(&route.mu, func() {
 			route.distance = cmd.distance
 			route.lastSeen = time.Now()
 		})
@@ -477,7 +486,7 @@ func (rt *RouteTable) upsertRoute(cmd rtCmdUpsertRoute) upsertRouteCmdResult {
 
 	// Ensure the route is in byTarget.
 	if rs := rt.byTarget[cmd.target]; rs == nil {
-		rt.byTarget[cmd.target] = MakeSet(route)
+		rt.byTarget[cmd.target] = set.MakeSet(route)
 	} else {
 		rs.Insert(route)
 	}
@@ -487,7 +496,7 @@ func (rt *RouteTable) upsertRoute(cmd rtCmdUpsertRoute) upsertRouteCmdResult {
 		nw.routes = append(nw.routes, route)
 	}
 	// Which can cause the best route to change.
-	rt.informObservers(oldBest, rt.updateBest(nw))
+	rt.informObservers(ctx, oldBest, rt.updateBest(nw))
 	return upsertRouteCmdResult{route, nil}
 }
 
@@ -516,7 +525,7 @@ func (rt *RouteTable) netsByZoneRelease(zone string, network ddp.Network) {
 }
 
 // informObservers informs observers of a routing change.
-func (rt *RouteTable) informObservers(oldBest, newBest *Route) {
+func (rt *RouteTable) informObservers(ctx context.Context, oldBest, newBest *Route) {
 	switch {
 	case oldBest == newBest:
 		// no change whatsoever. This case includes both are nil, where
@@ -524,17 +533,17 @@ func (rt *RouteTable) informObservers(oldBest, newBest *Route) {
 
 	case oldBest == nil: // newBest.Target != nil
 		for o := range rt.observers {
-			o.NetworkAdded(newBest)
+			o.NetworkAdded(ctx, newBest)
 		}
 
 	case newBest == nil: // oldBest != nil
 		for o := range rt.observers {
-			o.NetworkDeleted(oldBest)
+			o.NetworkDeleted(ctx, oldBest)
 		}
 
 	case oldBest.Target != newBest.Target || oldBest.Distance() != newBest.Distance():
 		for o := range rt.observers {
-			o.BestNetworkChanged(oldBest, newBest)
+			o.BestNetworkChanged(ctx, oldBest, newBest)
 		}
 	}
 }
@@ -543,7 +552,7 @@ func (rt *RouteTable) informObservers(oldBest, newBest *Route) {
 func (rt *RouteTable) BestRoutes(ctx context.Context) []*Route {
 	ret := make(chan []*Route, 1)
 	rt.commands <- rtCmdBestRoutes{ret: ret}
-	return waitRecv(ctx, ret)
+	return chutil.Recv(ctx, ret)
 }
 
 func (rt *RouteTable) bestRoutes() []*Route {
@@ -567,15 +576,15 @@ type routeKey struct {
 // changes.
 type RouteTableObserver interface {
 	// NetworkAdded is called when a network becomes routable.
-	NetworkAdded(best *Route)
+	NetworkAdded(ctx context.Context, best *Route)
 
 	// NetworkDeleted is called when a network becomes _un_routable.
-	NetworkDeleted(oldBest *Route)
+	NetworkDeleted(ctx context.Context, oldBest *Route)
 
 	// BestNetworkChanged is called when the best routing distance
 	// or route for a network has changed (from e.g. a direct EtherTalk
 	// connection to an AURP peer).
-	BestNetworkChanged(from, to *Route)
+	BestNetworkChanged(ctx context.Context, from, to *Route)
 }
 
 // network is a data structure representing an AppleTalk network.
@@ -588,23 +597,12 @@ type network struct {
 
 // routeTableCommand is satisfied by all internal commands.
 type routeTableCommand interface {
-	tagCommand()
+	tagRouteTableCommand()
 }
-
-func (rtCmdUpsertRoute) tagCommand()    {}
-func (rtCmdSetDistance) tagCommand()    {}
-func (rtCmdSetZones) tagCommand()       {}
-func (rtCmdDeleteRoute) tagCommand()    {}
-func (rtCmdDeleteTarget) tagCommand()   {}
-func (rtCmdDump) tagCommand()           {}
-func (rtCmdRoutesForZone) tagCommand()  {}
-func (rtCmdAllZoneNames) tagCommand()   {}
-func (rtCmdBestRoutes) tagCommand()     {}
-func (rtCmdAddObserver) tagCommand()    {}
-func (rtCmdRemoveObserver) tagCommand() {}
 
 // rtCmdUpsertRoute is sent to create or update a route.
 type rtCmdUpsertRoute struct {
+	routeTableCommand
 	target           RouteTarget
 	netStart, netEnd ddp.Network
 	extended         bool
@@ -614,12 +612,14 @@ type rtCmdUpsertRoute struct {
 
 // upsertRouteCmdResult is the result of an rtCmdUpsertRoute.
 type upsertRouteCmdResult struct {
+	// not a command
 	route *Route
 	err   error
 }
 
 // rtCmdSetDistance is sent to update a route's distance.
 type rtCmdSetDistance struct {
+	routeTableCommand
 	target   RouteTarget
 	netStart ddp.Network
 	distance uint8
@@ -628,14 +628,16 @@ type rtCmdSetDistance struct {
 
 // rtCmdSetZones is sent to update a route's zones.
 type rtCmdSetZones struct {
+	routeTableCommand
 	target   RouteTarget
 	netStart ddp.Network
-	zones    Set[string]
+	zones    set.Set[string]
 	ret      chan<- error
 }
 
 // rtCmdDeleteRoute is sent to delete a route.
 type rtCmdDeleteRoute struct {
+	routeTableCommand
 	target   RouteTarget
 	netStart ddp.Network
 	ret      chan<- error
@@ -643,6 +645,7 @@ type rtCmdDeleteRoute struct {
 
 // rtCmdDeleteTarget is sent to delete all routes associated with a target.
 type rtCmdDeleteTarget struct {
+	routeTableCommand
 	target   RouteTarget
 	netStart ddp.Network
 	done     chan<- struct{}
@@ -650,84 +653,40 @@ type rtCmdDeleteTarget struct {
 
 // rtCmdDump is sent to retrieve a dump of all routes in the table.
 type rtCmdDump struct {
+	routeTableCommand
 	ret chan<- []*Route
 }
 
 // rtCmdRoutesForZone is sent to retrieve best routes advertising a particular
 // zone.
 type rtCmdRoutesForZone struct {
+	routeTableCommand
 	zone string
 	ret  chan<- []*Route
 }
 
 // rtCmdAllZoneNames is sent to retrieve a list of all routable zone names.
 type rtCmdAllZoneNames struct {
+	routeTableCommand
 	ret chan<- []string
 }
 
 // rtCmdBestRoutes is sent to retrieve all best routes.
 type rtCmdBestRoutes struct {
+	routeTableCommand
 	ret chan<- []*Route
 }
 
 // rtCmdAddObserver is sent to register an observer.
 type rtCmdAddObserver struct {
+	routeTableCommand
 	observer RouteTableObserver
 	done     chan<- struct{}
 }
 
 // addObserverCmd is sent to unregister an observer.
 type rtCmdRemoveObserver struct {
+	routeTableCommand
 	observer RouteTableObserver
 	done     chan<- struct{}
-}
-
-// wait0 waits for either the context or the done channel.
-func wait0(ctx context.Context, done <-chan struct{}) {
-	if done == nil {
-		panic("wait0 on nil done channel")
-	}
-	select {
-	case <-ctx.Done():
-	case <-done:
-	}
-}
-
-// waitErr waits for either the context or the error result channel.
-func waitErr(ctx context.Context, ret <-chan error) error {
-	if ret == nil {
-		panic("waitErr on nil ret channel")
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case err := <-ret:
-		return err
-	}
-}
-
-// waitSend waits for either the context or the return channel.
-func waitSend[T any](ctx context.Context, ret chan<- T, v T) {
-	if ret == nil {
-		panic("waitSend on nil ret channel")
-	}
-	select {
-	case <-ctx.Done():
-	case ret <- v:
-	}
-}
-
-// waitSend waits for either the context or the return channel. If the context
-// becomes done, it returns the zero value.
-func waitRecv[T any](ctx context.Context, ret <-chan T) T {
-	if ret == nil {
-		panic("waitRecv on nil ret channel")
-	}
-	select {
-	case <-ctx.Done():
-		var zero T
-		return zero
-	case v := <-ret:
-		return v
-	}
 }
