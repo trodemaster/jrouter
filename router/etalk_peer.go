@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"drjosh.dev/jrouter/atalk/ddp"
+	"drjosh.dev/jrouter/router/rtab"
 )
 
 // EtherTalkPeer holds data needed to forward packets via another router on a
@@ -49,7 +50,7 @@ func (p EtherTalkPeer) RouteTargetKey() string {
 }
 
 // Class returns TargetClassAppleTalkPeer.
-func (p EtherTalkPeer) Class() TargetClass { return TargetClassAppleTalkPeer }
+func (p EtherTalkPeer) Class() rtab.TargetClass { return rtab.TargetClassAppleTalkPeer }
 
 func (p EtherTalkPeer) String() string {
 	return fmt.Sprintf("%d.%d via %s", p.PeerAddr.Network, p.PeerAddr.Node, p.Port.device)

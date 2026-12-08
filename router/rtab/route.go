@@ -14,7 +14,7 @@
    limitations under the License.
 */
 
-package router
+package rtab
 
 import (
 	"context"
@@ -25,11 +25,7 @@ import (
 	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/atalk/rtmp"
 	"drjosh.dev/jrouter/aurp"
-)
-
-const (
-	maxRouteAge      = 10 * time.Minute // TODO: confirm
-	maxRouteDistance = 15
+	"drjosh.dev/jrouter/internal/set"
 )
 
 var (
@@ -62,7 +58,7 @@ type Route struct {
 	// zones are the zone names for the network. This is stored per-route,
 	// because different route sources may have different opinions on the
 	// zone-network mapping.
-	zones Set[string]
+	zones set.Set[string]
 }
 
 // Clone returns a shallow clone of this route. If r is nil, it returns nil.
@@ -176,7 +172,7 @@ func (r *Route) Validate() error {
 		return errNoZones
 	}
 	if r.Target.Class() == TargetClassAppleTalkPeer {
-		if time.Since(r.lastSeen) > maxRouteAge {
+		if time.Since(r.lastSeen) > ddp.MaxRouteAge {
 			return errExpired
 		}
 	}
@@ -191,7 +187,7 @@ func (r *Route) Expired() bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.Target.Class() == TargetClassAppleTalkPeer {
-		return time.Since(r.lastSeen) > maxRouteAge
+		return time.Since(r.lastSeen) > ddp.MaxRouteAge
 	}
 	return false
 }

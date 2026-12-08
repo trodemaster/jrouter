@@ -1,0 +1,34 @@
+<table>
+	<thead><tr>
+		<th>Configured addr</th>
+		<th>Remote addr</th>
+		<th>Enabled?</th>
+		<th>Running?</th>
+		<th>Receiver state</th>
+		<th>Sender state</th>
+		<th>RecvCh len</th>
+		<th>Last heard from</th>
+		<th>Last reconnect</th>
+		<th>Last update</th>
+		<th>Last send</th>
+		<th>Send retries</th>
+	</tr></thead>
+	<tbody>
+{{range $peer := . }}
+	<tr>
+		<td>{{$peer.ConfiguredAddr}}</td>
+		<td><a href="/chatlog/{{$peer.RemoteAddr}}">{{$peer.RemoteAddr}}</a></td>
+		<td class="{{if $peer.Enabled}}green{{else}}red{{end}}">{{if $peer.Enabled}}enabled{{else}}disabled{{end}}</td>
+		<td class="{{if $peer.Running}}green{{else}}red{{end}}">{{if $peer.Running}}running{{else}}stopped{{end}}</td>
+		<td class="{{if $peer.ReceiverConnected}}green{{else}}red{{end}}">{{$peer.ReceiverState}}</td>
+		<td class="{{if $peer.SenderConnected}}green{{else}}red{{end}}">{{$peer.SenderState}}</td>
+		<td>{{$peer.ReceiveChLen}}</td>
+		<td>{{$peer.LastHeardFrom | ago}}</td>
+		<td>{{$peer.LastReconnect | ago}}</td>
+		<td>{{$peer.LastUpdate | ago}}</td>
+		<td>{{$peer.LastSend | ago}}</td>
+		<td>{{$peer.SendRetries}}</td>
+	</tr>
+{{end}}
+	</tbody>
+</table>

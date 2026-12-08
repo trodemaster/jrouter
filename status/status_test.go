@@ -52,7 +52,10 @@ func TestSmokeStatusTemplate(t *testing.T) {
 			},
 			"Alpacas": &templatedItem{
 				tmpl: template.Must(template.New("alpacas").Parse("Alpacas enabled at: {{.AlpacasEnabled}}")),
-				cb: func(context.Context) (any, error) {
+				cb: func(ctx context.Context) (any, error) {
+					if ctx == nil {
+						t.Error("Alpacas item callback called with nil context")
+					}
 					return struct {
 						AlpacasEnabled time.Time
 					}{time.Now()}, nil
@@ -75,8 +78,10 @@ func TestSmokeStatusTemplate(t *testing.T) {
 		StartTime:    startTime.Format(time.RFC1123),
 		StartTimeAgo: time.Since(startTime),
 		CurrentTime:  time.Now().Format(time.RFC1123),
-		Ctx:          context.Background(),
 	}
+	statusTmpl.Funcs(template.FuncMap{
+		"ctx": func() context.Context { return t.Context() },
+	})
 
 	if err := statusTmpl.Execute(io.Discard, data); err != nil {
 		t.Errorf("statusData.Execute(io.Discard, data) = %v", err)

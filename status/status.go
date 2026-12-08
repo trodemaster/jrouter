@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"maps"
 	"net/http"
 	"os"
 	"os/user"
@@ -56,21 +57,18 @@ var (
 	startTime = time.Now()
 
 	rootItem = &simpleItem{
-		baseItem: baseItem{
-			items: make(map[string]item),
-		},
+		items: make(map[string]item),
 	}
 
-	// The inbuilt templates should always parse. Rather than use template.Must,
-	// successful parsing is enforced by the smoke tests.
-	statusTmpl, _ = template.New("status").Funcs(FuncMap()).Parse(statusTmplSrc)
-	errorTmpl, _  = template.New("item-error").Funcs(FuncMap()).Parse(errorTmplSrc)
+	statusTmpl = template.Must(template.New("status").Funcs(FuncMap()).Parse(statusTmplSrc))
+	errorTmpl  = template.Must(template.New("item-error").Funcs(FuncMap()).Parse(errorTmplSrc))
 )
 
 func FuncMap() template.FuncMap {
 	return template.FuncMap{
 		"printJSON": printJSON,
 		"ago":       ago,
+		"ctx":       func() context.Context { return nil },
 	}
 }
 
@@ -93,7 +91,6 @@ type statusData struct {
 	StartTimeAgo time.Duration
 	CurrentTime  string
 	March        bool
-	Ctx          context.Context // request context for Eval calls inside the template execution only
 }
 
 type errorData struct {
@@ -122,6 +119,7 @@ func parentItem(ctx context.Context) item {
 
 type baseItem struct {
 	mu    sync.RWMutex
+	title string
 	items map[string]item
 }
 
@@ -140,11 +138,7 @@ func (i *baseItem) delSubItem(title string) {
 func (i *baseItem) Items() map[string]item {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	icopy := make(map[string]item, len(i.items))
-	for k, v := range i.items {
-		icopy[k] = v
-	}
-	return icopy
+	return maps.Clone(i.items)
 }
 
 // SimpleItem is for untemplated status items that only report a simple non-HTML string.
@@ -192,6 +186,10 @@ func (i *templatedItem) Eval(ctx context.Context) template.HTML {
 		})
 		return template.HTML(sb.String())
 	}
+
+	i.tmpl.Funcs(template.FuncMap{
+		"ctx": func() context.Context { return ctx },
+	})
 	if err := i.tmpl.Execute(&sb, data); err != nil {
 		errorTmpl.Execute(&sb, errorData{
 			Operation: "Error while executing item template",
@@ -229,12 +227,14 @@ func Handle(w http.ResponseWriter, r *http.Request) {
 		StartTimeAgo: time.Since(startTime),
 		CurrentTime:  time.Now().Format(time.RFC1123),
 		March:        time.Now().Month() == time.March,
-		Ctx:          r.Context(),
 	}
 
 	// The status template ranges over the items.
 	rootItem.mu.RLock()
 	defer rootItem.mu.RUnlock()
+	statusTmpl.Funcs(template.FuncMap{
+		"ctx": func() context.Context { return r.Context() },
+	})
 	if err := statusTmpl.Execute(w, data); err != nil {
 		errorTmpl.Execute(w, errorData{
 			Operation: "Error while executing main template",
@@ -254,11 +254,9 @@ func AddItem(parent context.Context, title, tmpl string, cb func(context.Context
 	}
 
 	item := &templatedItem{
-		baseItem: baseItem{
-			items: make(map[string]item),
-		},
-		tmpl: template.New(title).Funcs(FuncMap()),
-		cb:   cb,
+		items: make(map[string]item),
+		tmpl:  template.New(title).Funcs(FuncMap()),
+		cb:    cb,
 	}
 
 	if _, err := item.tmpl.Parse(tmpl); err != nil {
@@ -278,10 +276,8 @@ func AddItem(parent context.Context, title, tmpl string, cb func(context.Context
 // item by calling setStatus.
 func AddSimpleItem(parent context.Context, title string) (ctx context.Context, setStatus func(string), done func()) {
 	item := &simpleItem{
-		baseItem: baseItem{
-			items: make(map[string]item),
-		},
-		stat: "Unknown status",
+		items: make(map[string]item),
+		stat:  "Unknown status",
 	}
 	pitem := parentItem(parent)
 	pitem.addSubItem(title, item)

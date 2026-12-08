@@ -31,6 +31,9 @@ import (
 
 	"drjosh.dev/jrouter/atalk"
 	"drjosh.dev/jrouter/atalk/ddp"
+	"drjosh.dev/jrouter/internal/mutil"
+	"drjosh.dev/jrouter/internal/set"
+	"drjosh.dev/jrouter/router/rtab"
 	"drjosh.dev/jrouter/status"
 	"github.com/google/gopacket/pcap"
 	"github.com/prometheus/client_golang/prometheus"
@@ -85,8 +88,8 @@ type EtherTalkPort struct {
 	netStart        ddp.Network
 	netEnd          ddp.Network
 	defaultZoneName string
-	availableZones  *SSet[string]
-	ziAccumulators  *xsync.Map[ddp.Addr, *ZIAccumulator] // peer router -> zone info
+	availableZones  *set.SSet[string]
+	ziAccumulators  *xsync.Map[ddp.Addr, *rtab.ZIAccumulator] // peer router -> zone info
 
 	// Closed when the port is ready to send general traffic
 	readyCh chan struct{}
@@ -105,7 +108,7 @@ func (router *Router) NewEtherTalkPort(
 	netStart ddp.Network,
 	netEnd ddp.Network,
 	defaultZoneName string,
-	availableZones Set[string],
+	availableZones set.Set[string],
 	pcapHandle *pcap.Handle,
 ) *EtherTalkPort {
 
@@ -120,9 +123,9 @@ func (router *Router) NewEtherTalkPort(
 		netStart:        netStart,
 		netEnd:          netEnd,
 		defaultZoneName: defaultZoneName,
-		availableZones:  MakeSSet[string](),
+		availableZones:  set.MakeSSet[string](),
 		pcapHandle:      pcapHandle,
-		ziAccumulators:  xsync.NewMap[ddp.Addr, *ZIAccumulator](),
+		ziAccumulators:  xsync.NewMap[ddp.Addr, *rtab.ZIAccumulator](),
 
 		readyCh: make(chan struct{}),
 
@@ -176,7 +179,7 @@ func (port *EtherTalkPort) SendPackets(ctx context.Context) {
 			0: {Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())},
 			1: {Dir: reflect.SelectRecv, Chan: reflect.ValueOf(port.outboxesChangedCh)},
 		}
-		withLock(&port.outboxesMu, func() {
+		mutil.WithLock(&port.outboxesMu, func() {
 			if len(port.outboxes) == 0 {
 				statusStr.Store("No outboxes pending")
 				return
@@ -265,7 +268,7 @@ func (port *EtherTalkPort) ProcessPackets(ctx context.Context) {
 
 			setStatus("Handling DDP packet")
 
-			// Packet for us? Our network?
+			// Packet for our network, or some other network?
 			// "The network number 0 is reserved to mean unknown; by default
 			// it specifies the local network to which the node is
 			// connected. Packets whose destination network number is 0 are
@@ -278,39 +281,59 @@ func (port *EtherTalkPort) ProcessPackets(ctx context.Context) {
 				continue
 			}
 
-			// To me?
-			// "Node ID 0 indicates any router on the network"- I'm a router
-			// "node ID $FF indicates either a network-wide or zone-specific
-			// broadcast"- that's relevant
-			if ddpIn.DstNode != ddp.NodeAnyRouter && ddpIn.DstNode != ddp.NodeBroadcast && ddpIn.DstNode != port.myAddr.Node {
-				continue
-			}
-
-			switch ddpIn.DstSocket {
-			case ddp.SocketRTMP:
-				if err := port.HandleRTMP(ctx, ddpIn); err != nil {
-					port.logger.Error("RTMP: Couldn't handle packet", "error", err)
-				}
-
-			case ddp.SocketNBP:
-				if err := port.HandleNBP(ctx, ddpIn); err != nil {
-					port.logger.Error("NBP: Couldn't handle packet", "error", err)
-				}
-
-			case ddp.SocketAEP:
-				if err := port.router.HandleAEP(ctx, ddpIn); err != nil {
-					port.logger.Error("AEP: Couldn't handle packet", "error", err)
-				}
-
-			case ddp.SocketZIP:
-				if err := port.HandleZIP(ctx, ddpIn); err != nil {
-					port.logger.Error("ZIP: Couldn't handle packet", "error", err)
-				}
-
-			default:
-				port.logger.Error("DDP: No handler for socket", "dst-socket", ddpIn.DstSocket)
-			}
+			// Input the packet, might be for us.
+			port.input(ctx, ddpIn)
 		}
+	}
+}
+
+// input handles packets addressed to the router itself (including broadcast).
+func (port *EtherTalkPort) input(ctx context.Context, ddpIn *ddp.ExtPacket) {
+	// To me?
+	// "Node ID 0 indicates any router on the network"- I'm a router
+	// "node ID $FF indicates either a network-wide or zone-specific
+	// broadcast"- that's relevant
+	switch ddpIn.DstNode {
+	case ddp.NodeAnyRouter, ddp.NodeBroadcast:
+		// Any-router or broadcast on any network in the network range.
+		// continue below
+
+	case port.myAddr.Node:
+		// Addressed to us (as in our network/node) specifically?
+		if ddpIn.DstNet != port.myAddr.Network {
+			// no, drop the packet
+			return
+		}
+		// yes, continue below
+
+	default:
+		// otherwise drop the packet.
+		return
+	}
+
+	switch ddpIn.DstSocket {
+	case ddp.SocketRTMP:
+		if err := port.HandleRTMP(ctx, ddpIn); err != nil {
+			port.logger.Error("RTMP: Couldn't handle packet", "error", err)
+		}
+
+	case ddp.SocketNBP:
+		if err := port.HandleNBP(ctx, ddpIn); err != nil {
+			port.logger.Error("NBP: Couldn't handle packet", "error", err)
+		}
+
+	case ddp.SocketAEP:
+		if err := port.router.HandleAEP(ctx, ddpIn); err != nil {
+			port.logger.Error("AEP: Couldn't handle packet", "error", err)
+		}
+
+	case ddp.SocketZIP:
+		if err := port.HandleZIP(ctx, ddpIn); err != nil {
+			port.logger.Error("ZIP: Couldn't handle packet", "error", err)
+		}
+
+	default:
+		port.logger.Error("DDP: No handler for socket", "dst-socket", ddpIn.DstSocket)
 	}
 }
 
@@ -394,11 +417,12 @@ func (port *EtherTalkPort) ReadPackets(ctx context.Context) {
 				// port.Logger.Debug(fmt.Sprintf("DDP: Gleaned that %d.%d -> %v", srcAddr.Network, srcAddr.Node, ethFrame.Src))
 			}
 
+			// Accept the packet for processing.
 			select {
 			case <-ctx.Done():
 				return
 			case port.incomingCh <- ddpIn:
-				// handed off to Run
+				// handed over to ProcessPackets
 			}
 
 		default:
@@ -423,6 +447,7 @@ func (port *EtherTalkPort) Send(ctx context.Context, pkt *ddp.ExtPacket) error {
 		return errPortNotReady
 	}
 
+	// TODO: remove this hack !
 	if pkt.DstNet == port.myAddr.Network && pkt.DstNode == port.myAddr.Node {
 		port.incomingCh <- pkt
 		return nil
@@ -471,7 +496,7 @@ func (port *EtherTalkPort) RouteTargetKey() string {
 }
 
 // Class returns TargetClassDirect.
-func (port *EtherTalkPort) Class() TargetClass { return TargetClassDirect }
+func (port *EtherTalkPort) Class() rtab.TargetClass { return rtab.TargetClassDirect }
 
 func (port *EtherTalkPort) String() string {
 	return port.device

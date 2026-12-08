@@ -24,6 +24,7 @@ import (
 	"drjosh.dev/jrouter/atalk/atp"
 	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/atalk/zip"
+	"drjosh.dev/jrouter/router/rtab"
 	"github.com/sfiera/multitalk/pkg/ethernet"
 )
 
@@ -170,7 +171,7 @@ func (port *EtherTalkPort) handleZIPReply(ctx context.Context, ddpIn *ddp.ExtPac
 	}
 
 	// Obtain an accumulator for the zone information.
-	acc, _ := port.ziAccumulators.LoadOrStore(peer.PeerAddr, NewZIAccumulator(int(zipIn.Count)))
+	acc, _ := port.ziAccumulators.LoadOrStore(peer.PeerAddr, rtab.NewZIAccumulator(int(zipIn.Count)))
 	for _, zt := range zipIn.Tuples {
 		acc.Add(zt.Network, zt.Name)
 	}

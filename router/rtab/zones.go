@@ -14,7 +14,7 @@
    limitations under the License.
 */
 
-package router
+package rtab
 
 import (
 	"context"
@@ -24,6 +24,9 @@ import (
 	"sync"
 
 	"drjosh.dev/jrouter/atalk/ddp"
+	"drjosh.dev/jrouter/internal/chutil"
+	"drjosh.dev/jrouter/internal/mutil"
+	"drjosh.dev/jrouter/internal/set"
 )
 
 // ZIAccumulator combines the information from multiple extended ZIP Reply
@@ -31,14 +34,14 @@ import (
 type ZIAccumulator struct {
 	mu           sync.Mutex
 	have, target int
-	zonesByNet   map[ddp.Network]Set[string]
+	zonesByNet   map[ddp.Network]set.Set[string]
 }
 
 // NewZIAccumulator creates a new ZIAccumulator.
 func NewZIAccumulator(target int) *ZIAccumulator {
 	return &ZIAccumulator{
 		target:     target,
-		zonesByNet: make(map[ddp.Network]Set[string]),
+		zonesByNet: make(map[ddp.Network]set.Set[string]),
 	}
 }
 
@@ -47,13 +50,13 @@ func (a *ZIAccumulator) Add(n ddp.Network, z string) {
 	defer a.mu.Unlock()
 	a.have++
 	if a.zonesByNet[n] == nil {
-		a.zonesByNet[n] = MakeSet(z)
+		a.zonesByNet[n] = set.MakeSet(z)
 		return
 	}
 	a.zonesByNet[n].Insert(z)
 }
 
-func (a *ZIAccumulator) All(yield func(ddp.Network, Set[string]) bool) {
+func (a *ZIAccumulator) All(yield func(ddp.Network, set.Set[string]) bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	maps.All(a.zonesByNet)(yield)
@@ -67,18 +70,18 @@ func (a *ZIAccumulator) Done() bool {
 
 // SetZones sets the zones associated with a route. It assumes the list of
 // zone names is complete.
-func (rt *RouteTable) SetZones(ctx context.Context, target RouteTarget, netStart ddp.Network, zones Set[string]) error {
+func (rt *RouteTable) SetZones(ctx context.Context, target RouteTarget, netStart ddp.Network, zones set.Set[string]) error {
 	ret := make(chan error)
-	rt.commands <- setZonesCmd{
+	rt.commands <- rtCmdSetZones{
 		target:   target,
 		netStart: netStart,
 		zones:    zones,
 		ret:      ret,
 	}
-	return waitErr(ctx, ret)
+	return chutil.RecvErr(ctx, ret)
 }
 
-func (rt *RouteTable) setZones(target RouteTarget, netStart ddp.Network, zones Set[string]) error {
+func (rt *RouteTable) setZones(ctx context.Context, target RouteTarget, netStart ddp.Network, zones set.Set[string]) error {
 	oldBest := rt.Lookup(netStart).Clone()
 
 	r := rt.byKey[routeKey{target, netStart}]
@@ -87,8 +90,8 @@ func (rt *RouteTable) setZones(target RouteTarget, netStart ddp.Network, zones S
 	}
 
 	// Replace the zones in the route
-	var oldZones Set[string]
-	withLock(&r.mu, func() {
+	var oldZones set.Set[string]
+	mutil.WithLock(&r.mu, func() {
 		oldZones, r.zones = r.zones, zones
 	})
 
@@ -108,7 +111,7 @@ func (rt *RouteTable) setZones(target RouteTarget, netStart ddp.Network, zones S
 	}
 
 	// Setting the zones usually makes a route valid.
-	rt.informObservers(oldBest, rt.updateBest(r.network))
+	rt.informObservers(ctx, oldBest, rt.updateBest(r.network))
 	return nil
 }
 
@@ -135,11 +138,11 @@ func (rt *RouteTable) ZonesForNetworks(networks []ddp.Network) map[ddp.Network][
 // NBP BrRq.
 func (rt *RouteTable) RoutesForZone(ctx context.Context, zone string) []*Route {
 	ret := make(chan []*Route, 1)
-	rt.commands <- routesForZoneCmd{
+	rt.commands <- rtCmdRoutesForZone{
 		zone: zone,
 		ret:  ret,
 	}
-	return waitRecv(ctx, ret)
+	return chutil.Recv(ctx, ret)
 }
 
 func (rt *RouteTable) routesForZone(zone string) []*Route {
@@ -168,8 +171,8 @@ func (rt *RouteTable) routesForZone(zone string) []*Route {
 // GetZoneList function.
 func (rt *RouteTable) AllZoneNames(ctx context.Context) []string {
 	ret := make(chan []string, 1)
-	rt.commands <- allZoneNamesCmd{ret: ret}
-	return waitRecv(ctx, ret)
+	rt.commands <- rtCmdAllZoneNames{ret: ret}
+	return chutil.Recv(ctx, ret)
 }
 
 func (rt *RouteTable) allZoneNames() []string {

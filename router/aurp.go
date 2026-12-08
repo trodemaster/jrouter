@@ -28,6 +28,7 @@ import (
 
 	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/aurp"
+	"drjosh.dev/jrouter/router/aurppeer"
 	"drjosh.dev/jrouter/status"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -70,9 +71,17 @@ func (r *Router) AURPInput(ctx context.Context, logger *slog.Logger, wg *sync.Wa
 
 		logger.Debug("AURP: Read packet from peer", "pkt-type", reflect.TypeOf(pkt), "raddr", raddr, "sourceDI", dh.SourceDI)
 
-		var peer *AURPPeer
+		var peer *aurppeer.AURPPeer
 		if r.Config.OpenPeering {
-			p, err := r.AURPPeers.LookupOrCreate(ctx, logger, r.RouteTable, udpConn, "", raddr.IP, r.Identity, dh.SourceDI)
+			p, err := r.AURPPeers.LookupOrCreate(
+				ctx,
+				logger,
+				wg,
+				raddr.IP.String(),
+				false,       /* not configured, we learned about this peer because they sent a packet to us */
+				dh.SourceDI, /* we do know how they refer to themselves though */
+				true,        /* start enabled; no need to delay */
+			)
 			if err != nil {
 				logger.Warn("AURP: peer LookupOrCreate", "error", err)
 				continue
@@ -94,12 +103,6 @@ func (r *Router) AURPInput(ctx context.Context, logger *slog.Logger, wg *sync.Wa
 		// The "call you by what you call yourself" doctrine
 		peer.Transport.SetRemoteDI(dh.SourceDI)
 
-		if !peer.Running() {
-			// Run the peer handler. It doesn't matter if it starts running
-			// concurrently.
-			wg.Go(func() { peer.Handle(ctx) })
-		}
-
 		switch tpkt := pkt.(type) {
 		case aurp.RoutingPacket:
 			if dh.PacketType != aurp.PacketTypeRouting {
@@ -108,13 +111,8 @@ func (r *Router) AURPInput(ctx context.Context, logger *slog.Logger, wg *sync.Wa
 			}
 			// It's AURP routing data.
 			// Pass the packet to the goroutine in charge of this peer.
-			select {
-			case peer.receiveCh <- tpkt:
-				// That's it for us.
-
-			case <-ctx.Done():
-				return
-			}
+			peer.Input(ctx, tpkt)
+			// That's it for us.
 			continue
 
 		case *aurp.AppleTalkPacket:
@@ -143,26 +141,28 @@ func (r *Router) AURPInput(ctx context.Context, logger *slog.Logger, wg *sync.Wa
 					break
 				}
 			}
-			if localPort != nil && ddpIn.DstNode == ddp.NodeAnyRouter {
-				switch ddpIn.DstSocket {
-				case ddp.SocketAEP:
-					// We should respond to pings received over AURP.
-					if err := r.HandleAEP(ctx, ddpIn); err != nil {
-						logger.Error("AEP/DDP/AURP handling", "error", err)
-					}
+			if localPort != nil {
+				// Is the packet for me specifically?
+				if ddpIn.DstNode == ddp.NodeAnyRouter || (ddpIn.DstNet == localPort.myAddr.Network && ddpIn.DstNode == localPort.myAddr.Node) {
+					switch ddpIn.DstSocket {
+					case ddp.SocketAEP:
+						// We should respond to pings received over AURP.
+						if err := r.HandleAEP(ctx, ddpIn); err != nil {
+							logger.Error("AEP/DDP/AURP handling", "error", err)
+						}
 
-				case ddp.SocketNBP:
-					// Is it NBP? FwdReq needs translating.
-					// It's NBP, specifically it should be a FwdReq
-					if err := r.HandleNBPFromAURP(ctx, ddpIn); err != nil {
-						logger.Error("NBP/DDP/AURP handling", "error", err)
-					}
+					case ddp.SocketNBP:
+						// Is it NBP? FwdReq needs translating.
+						// It's NBP, specifically it should be a FwdReq
+						if err := r.HandleNBPFromAURP(ctx, ddpIn); err != nil {
+							logger.Error("NBP/DDP/AURP handling", "error", err)
+						}
 
-				default:
-					logger.Debug("DDP/AURP: I don't have anything 'listening' on that socket", "dst-socket", ddpIn.DstSocket)
+					default:
+						logger.Debug("DDP/AURP: I don't have anything 'listening' on that socket, dropping packet", "dst-socket", ddpIn.DstSocket)
+					}
+					continue
 				}
-
-				continue
 			}
 
 			// Output the packet!
