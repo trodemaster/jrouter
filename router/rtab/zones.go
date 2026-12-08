@@ -90,24 +90,17 @@ func (rt *RouteTable) setZones(ctx context.Context, target RouteTarget, netStart
 	}
 
 	// Replace the zones in the route
-	var oldZones set.Set[string]
 	mutil.WithLock(&r.mu, func() {
-		oldZones, r.zones = r.zones, zones
+		r.zones = zones
 	})
 
-	// Update reference counts
+	// Update netsByZone
 	for z := range zones {
-		if oldZones.Contains(z) {
-			// z was in the route before, it is still present.
-			delete(oldZones, z)
-			continue
+		// Ensure the network is present in the zone.
+		if rt.netsByZone[z] == nil {
+			rt.netsByZone[z] = make(set.Set[ddp.Network])
 		}
-		// z is a new addition to the route. Increment the reference count.
-		rt.netsByZoneRetain(z, r.NetStart())
-	}
-	for z := range oldZones {
-		// z was removed from the route. Decrement the reference count.
-		rt.netsByZoneRelease(z, r.NetStart())
+		rt.netsByZone[z].Insert(r.NetStart())
 	}
 
 	// Setting the zones usually makes a route valid.
@@ -146,19 +139,14 @@ func (rt *RouteTable) RoutesForZone(ctx context.Context, zone string) []*Route {
 }
 
 func (rt *RouteTable) routesForZone(zone string) []*Route {
-	netsRC := rt.netsRCByZone[zone]
-	if netsRC == nil {
-		return nil
-	}
-
+	nets := rt.netsByZone[zone]
 	var out []*Route
 
 	// We want routes we can actually use, but perhaps more importantly, only
 	// the best (lowest distance) valid route per network. This may mean some
 	// networks where _some_ route has the zone will be filtered out, because
 	// the _best_ route for the network _isn't_ advertising the zone.
-	for n := range netsRC {
-		// rc itself will be at least 1, otherwise release deletes it
+	for n := range nets {
 		if best := rt.Lookup(n); best.HasZone(zone) {
 			out = append(out, best)
 		}
@@ -178,11 +166,10 @@ func (rt *RouteTable) AllZoneNames(ctx context.Context) []string {
 func (rt *RouteTable) allZoneNames() []string {
 	return slices.Sorted(func(yield func(string) bool) {
 		// For all zones and their supporting networks...
-		for zn, netsRC := range rt.netsRCByZone {
+		for zn, nets := range rt.netsByZone {
 			// Check that at least one of the networks has a best route that is
 			// advertising the zone.
-			for n := range netsRC {
-				// rc itself will be at least 1, otherwise release deletes it
+			for n := range nets {
 				if rt.Lookup(n).HasZone(zn) {
 					if !yield(zn) {
 						return

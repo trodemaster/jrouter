@@ -82,12 +82,11 @@ type RouteTable struct {
 	byTarget map[RouteTarget]set.Set[*Route]
 
 	// netsRCByZone provides a reverse mapping of zone names to networks.
-	// A zone can be present in multiple networks.
-	// (Whether or not a network can actually handle a zone depends on whether
-	// the best route for that network is advertising the zone.)
-	// Each network is represented by a reference count of routes supplying the
-	// zone/network combination.
-	netsRCByZone map[string]map[ddp.Network]int
+	// (A zone can be present in multiple networks.)
+	// A network will be present if any route for the network has advertised the
+	// zone, but the best route for the network might not advertise the zone, so
+	// the policy is to check the best route has the zone before using the info.
+	netsByZone map[string]set.Set[ddp.Network]
 
 	// observers can observe changes to routing information.
 	observers set.Set[RouteTableObserver]
@@ -96,11 +95,11 @@ type RouteTable struct {
 // NewRouteTable initialises a new empty route table.
 func NewRouteTable(ctx context.Context) *RouteTable {
 	rt := &RouteTable{
-		commands:     make(chan routeTableCommand, 64), // these should be cleared quickly!
-		byKey:        map[routeKey]*Route{},
-		byTarget:     map[RouteTarget]set.Set[*Route]{},
-		netsRCByZone: map[string]map[ddp.Network]int{},
-		observers:    set.Set[RouteTableObserver]{},
+		commands:   make(chan routeTableCommand, 64), // these should be cleared quickly!
+		byKey:      map[routeKey]*Route{},
+		byTarget:   map[RouteTarget]set.Set[*Route]{},
+		netsByZone: map[string]set.Set[ddp.Network]{},
+		observers:  set.Set[RouteTableObserver]{},
 	}
 
 	status.AddItem(ctx, "Routing table", routingTableTemplate, rt.status)
@@ -322,13 +321,8 @@ func (rt *RouteTable) deleteTarget(ctx context.Context, target RouteTarget) {
 			target:   target,
 			netStart: netStart,
 		})
-
-		mutil.WithRLock(&route.mu, func() {
-			// Decrement the reference counts for the zone/network pairs.
-			for z := range route.zones {
-				rt.netsByZoneRelease(z, netStart)
-			}
-		})
+		// Don't adjust netsByZone, merely removing the route lets the filtering
+		// in allZones etc work if needed
 	}
 
 	for nw, oldBest := range oldBests {
@@ -373,12 +367,7 @@ func (rt *RouteTable) deleteRoute(ctx context.Context, target RouteTarget, netSt
 		}
 	}
 
-	mutil.WithRLock(&route.mu, func() {
-		// Decrement the reference counts for the zone/network pairs.
-		for z := range route.zones {
-			rt.netsByZoneRelease(z, route.network.NetStart)
-		}
-	})
+	// No need to adjust netsByZone.
 
 	// Delete the route from the network.
 	route.network.routes = slices.DeleteFunc(route.network.routes, func(r *Route) bool {
@@ -498,30 +487,6 @@ func (rt *RouteTable) upsertRoute(ctx context.Context, cmd rtCmdUpsertRoute) ups
 	// Which can cause the best route to change.
 	rt.informObservers(ctx, oldBest, rt.updateBest(nw))
 	return upsertRouteCmdResult{route, nil}
-}
-
-// netsByZoneRetain increments the reference count for a zone/network pair.
-func (rt *RouteTable) netsByZoneRetain(zone string, network ddp.Network) {
-	netsRC := rt.netsRCByZone[zone]
-	if netsRC == nil {
-		netsRC = map[ddp.Network]int{}
-		rt.netsRCByZone[zone] = netsRC
-	}
-	netsRC[network]++
-}
-
-// netsByZoneRelease decrements the reference count for a zone/network pair,
-// deleting the network from the zone when it reaches zero, or also the zone if
-// no supporting networks remain.
-func (rt *RouteTable) netsByZoneRelease(zone string, network ddp.Network) {
-	netsRC := rt.netsRCByZone[zone]
-	if netsRC == nil {
-		return
-	}
-	netsRC[network]--
-	if netsRC[network] <= 0 {
-		delete(rt.netsRCByZone, zone)
-	}
 }
 
 // informObservers informs observers of a routing change.
