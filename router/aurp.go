@@ -143,25 +143,28 @@ func (r *Router) AURPInput(ctx context.Context, logger *slog.Logger, wg *sync.Wa
 			}
 			if localPort != nil {
 				// Is the packet for me specifically?
-				if ddpIn.DstNode == ddp.NodeAnyRouter || (ddpIn.DstNet == localPort.myAddr.Network && ddpIn.DstNode == localPort.myAddr.Node) {
-					switch ddpIn.DstSocket {
-					case ddp.SocketAEP:
-						// We should respond to pings received over AURP.
-						if err := r.HandleAEP(ctx, ddpIn); err != nil {
-							logger.Error("AEP/DDP/AURP handling", "error", err)
-						}
+				me, ready := localPort.Address()
+				if ready {
+					if ddpIn.DstNode == ddp.NodeAnyRouter || (ddpIn.DstNet == me.Network && ddpIn.DstNode == me.Node) {
+						switch ddpIn.DstSocket {
+						case ddp.SocketAEP:
+							// We should respond to pings received over AURP.
+							if err := r.HandleAEP(ctx, ddpIn); err != nil {
+								logger.Error("AEP/DDP/AURP handling", "error", err)
+							}
 
-					case ddp.SocketNBP:
-						// Is it NBP? FwdReq needs translating.
-						// It's NBP, specifically it should be a FwdReq
-						if err := r.HandleNBPFromAURP(ctx, ddpIn); err != nil {
-							logger.Error("NBP/DDP/AURP handling", "error", err)
-						}
+						case ddp.SocketNBP:
+							// Is it NBP? FwdReq needs translating.
+							// It's NBP, specifically it should be a FwdReq
+							if err := r.HandleNBPFromAURP(ctx, ddpIn); err != nil {
+								logger.Error("NBP/DDP/AURP handling", "error", err)
+							}
 
-					default:
-						logger.Debug("DDP/AURP: I don't have anything 'listening' on that socket, dropping packet", "dst-socket", ddpIn.DstSocket)
+						default:
+							logger.Debug("DDP/AURP: I don't have anything 'listening' on that socket, dropping packet", "dst-socket", ddpIn.DstSocket)
+						}
+						continue
 					}
-					continue
 				}
 			}
 

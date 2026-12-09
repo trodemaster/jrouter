@@ -468,6 +468,17 @@ func (port *EtherTalkPort) Send(ctx context.Context, pkt *ddp.ExtPacket) error {
 	return nil
 }
 
+// Address returns the router's DDP address in the network on this port.
+// port is not yet ready, it returns the zero address and false.
+func (port *EtherTalkPort) Address() (ddp.Addr, bool) {
+	select {
+	case <-port.readyCh:
+		return port.myAddr, true
+	default:
+		return ddp.Addr{}, false
+	}
+}
+
 // RunAARP runs the AARP state machine.
 func (port *EtherTalkPort) RunAARP(ctx context.Context) (err error) {
 	return port.aarpMachine.Run(ctx)
