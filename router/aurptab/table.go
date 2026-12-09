@@ -210,10 +210,22 @@ func (t *AURPPeerTable) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (t *AURPPeerTable) status(ctx context.Context) (any, error) {
 	var states []*aurppeer.AURPPeerState
 	mutil.WithRLock(&t.mu, func() {
-		// ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-		// defer cancel()
-		for _, peer := range t.peersByIP {
-			states = append(states, peer.DumpState(ctx))
+		for raddr, peer := range t.peersByIP {
+			// DumpState should be snappy. If it's not, something weird is
+			// happening with the peer goroutine.
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+			state := peer.DumpState(ctx)
+			cancel()
+
+			if state == nil {
+				// Say it isn't running.
+				// (It may actually be running, but perhaps deadlocked.)
+				state = &aurppeer.AURPPeerState{
+					Running:    false,
+					RemoteAddr: net.IP(raddr[:]),
+				}
+			}
+			states = append(states, state)
 		}
 	})
 	slices.SortFunc(states, func(pa, pb *aurppeer.AURPPeerState) int {
@@ -259,12 +271,19 @@ func (t *AURPPeerTable) PeriodicallyAttemptConnections(ctx context.Context, logg
 		t.mu.RUnlock()
 
 		for confAddr, peer := range peers {
-			// TODO: We could skip re-resolving if the peer is connected...
-			// if peer.ReceiverState() == aurppeer.ReceiverUnconnected {
+			// DumpState should be snappy. If it's not, don't bother.
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+			state := peer.DumpState(ctx)
+			cancel()
+
+			if state == nil || state.ReceiverState != aurppeer.ReceiverUnconnected {
+				// It's connected, skip it.
+				continue
+			}
+
 			if err := t.resolveAndReconnect(ctx, logger, wg, peer, confAddr); err != nil {
 				t.logger.Warn("Couldn't attempt reconnection", "configured-addr", confAddr, "error", err)
 			}
-			//}
 		}
 	}
 }

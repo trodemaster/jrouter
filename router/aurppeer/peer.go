@@ -258,11 +258,8 @@ func (p *AURPPeer) String() string {
 // one will run.
 func (p *AURPPeer) Handle(ctx context.Context) {
 	p.state.Running = true
-	defer func() {
-		p.state.Running = false
-		// Stop listening to events if the goroutine exits
-		p.RouteTable.RemoveObserver(ctx, p)
-	}()
+	// Stop listening to events if the goroutine exits
+	defer p.RouteTable.RemoveObserver(ctx, p)
 
 	rticker := time.Tick(1 * time.Second)
 	sticker := time.Tick(1 * time.Second)

@@ -54,6 +54,10 @@ const routingTableTemplate = `
 		<td class="{{if $route.Valid}}green{{else}}red{{end}}">{{if $route.Valid}}valid{{else}}{{$route.Validate}}{{end}}</td>
 		<td>{{$route.Target}}</td>
 	</tr>
+{{else}}
+	<tr>
+		<td colspan="7">No routes in route table.</td>
+	</tr>
 {{end}}
 	</tbody>
 </table>
@@ -107,9 +111,11 @@ func NewRouteTable(ctx context.Context) *RouteTable {
 }
 
 func (rt *RouteTable) status(ctx context.Context) (any, error) {
-	// ctx, canc := context.WithTimeout(ctx, 100*time.Millisecond)
-	// defer canc()
+	// Dump should be snappy.
+	ctx, canc := context.WithTimeout(ctx, 10*time.Millisecond)
 	rs := rt.Dump(ctx)
+	canc()
+
 	slices.SortFunc(rs, func(ra, rb *Route) int {
 		return cmp.Compare(ra.NetStart(), rb.NetStart())
 	})
