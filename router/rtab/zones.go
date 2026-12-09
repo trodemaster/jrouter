@@ -71,7 +71,7 @@ func (a *ZIAccumulator) Done() bool {
 // SetZones sets the zones associated with a route. It assumes the list of
 // zone names is complete.
 func (rt *RouteTable) SetZones(ctx context.Context, target RouteTarget, netStart ddp.Network, zones set.Set[string]) error {
-	ret := make(chan error)
+	ret := make(chan error, 1)
 	rt.commands <- rtCmdSetZones{
 		target:   target,
 		netStart: netStart,
