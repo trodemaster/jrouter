@@ -70,7 +70,7 @@ func TestPacketRoundTrip(t *testing.T) {
 	for _, in := range packets {
 		var b bytes.Buffer
 		if _, err := in.WriteTo(&b); err != nil {
-			t.Errorf("(%T).WriteTo(*bytes.Buffer) error = %v", p, err)
+			t.Errorf("(%T).WriteTo(*bytes.Buffer) error = %v", in, err)
 		}
 
 		_, out, err := ParsePacket(b.Bytes())
