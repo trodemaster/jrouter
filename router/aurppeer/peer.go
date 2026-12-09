@@ -291,7 +291,7 @@ func (p *AURPPeer) Handle(ctx context.Context) {
 		case <-ctx.Done():
 			if !p.state.Enabled || p.state.SenderState == SenderUnconnected {
 				// Return immediately
-				p.logger.Info("AURPPeer context done, already disabled or unconnected")
+				p.logger.Debug("AURPPeer context done, already disabled or unconnected")
 				return
 			}
 			// Send a best-effort Router Down before returning
