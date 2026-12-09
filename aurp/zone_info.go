@@ -412,7 +412,11 @@ func (zs ZoneTuples) WriteTo(w io.Writer) (int64, error) {
 		if err != nil {
 			return pos, err
 		}
-		offsets[zt.Name] = uint16(pos - 4) // 4 = sizeof(count) + sizeof(network number)
+		// Why pos-2?
+		// Offset is relative to the length byte of the first zone name string
+		// in the packet. AccWriter started counting from the network number
+		// before it, which was 2 bytes.
+		offsets[zt.Name] = uint16(pos - 2)
 		a.WritePString(zt.Name)
 	}
 
