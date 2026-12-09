@@ -37,7 +37,6 @@ import (
 	"drjosh.dev/jrouter/status"
 	"github.com/google/gopacket/pcap"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/sfiera/multitalk/pkg/ethernet"
 	"github.com/sfiera/multitalk/pkg/ethertalk"
 )
@@ -89,7 +88,7 @@ type EtherTalkPort struct {
 	netEnd          ddp.Network
 	defaultZoneName string
 	availableZones  *set.SSet[string]
-	ziAccumulators  *xsync.Map[ddp.Addr, *rtab.ZIAccumulator] // peer router -> zone info
+	ziAccumulators  map[ddp.Addr]*rtab.ZIAccumulator // peer router -> zone info
 
 	// Closed when the port is ready to send general traffic
 	readyCh chan struct{}
@@ -125,7 +124,7 @@ func (router *Router) NewEtherTalkPort(
 		defaultZoneName: defaultZoneName,
 		availableZones:  set.MakeSSet[string](),
 		pcapHandle:      pcapHandle,
-		ziAccumulators:  xsync.NewMap[ddp.Addr, *rtab.ZIAccumulator](),
+		ziAccumulators:  map[ddp.Addr]*rtab.ZIAccumulator{},
 
 		readyCh: make(chan struct{}),
 

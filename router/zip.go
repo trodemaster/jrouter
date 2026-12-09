@@ -171,10 +171,13 @@ func (port *EtherTalkPort) handleZIPReply(ctx context.Context, ddpIn *ddp.ExtPac
 	}
 
 	// Obtain an accumulator for the zone information.
-	acc, _ := port.ziAccumulators.LoadOrStore(peer.PeerAddr, rtab.NewZIAccumulator(int(zipIn.Count)))
-	for _, zt := range zipIn.Tuples {
-		acc.Add(zt.Network, zt.Name)
+	acc := port.ziAccumulators[peer.PeerAddr]
+	if acc == nil {
+		acc = rtab.NewZIAccumulator(int(zipIn.Count))
+		port.ziAccumulators[peer.PeerAddr] = acc
 	}
+	// Add the zone tuples to the accumulator.
+	acc.Add(zipIn.Tuples)
 
 	// If it's a non-extended reply, we can assume the zone lists are complete,
 	// or at least ready for processing:
@@ -193,7 +196,7 @@ func (port *EtherTalkPort) handleZIPReply(ctx context.Context, ddpIn *ddp.ExtPac
 	}
 
 	// We're done with the accumulator
-	port.ziAccumulators.Delete(peer.PeerAddr)
+	delete(port.ziAccumulators, peer.PeerAddr)
 	return nil
 }
 

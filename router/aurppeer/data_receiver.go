@@ -400,10 +400,7 @@ func (p *AURPPeer) handleZIRsp(ctx context.Context, logger *slog.Logger, pkt *au
 		p.ziAccumulator = rtab.NewZIAccumulator(int(pkt.Count))
 	}
 	acc := p.ziAccumulator
-
-	for _, zt := range pkt.Tuples {
-		acc.Add(zt.Network, zt.Name)
-	}
+	acc.Add(pkt.Tuples)
 
 	// If it's a non-extended reply, we can assume the zone lists are complete,
 	// or at least ready for processing:

@@ -25,6 +25,7 @@ import (
 	"sync"
 
 	"drjosh.dev/jrouter/atalk/ddp"
+	"drjosh.dev/jrouter/atalk/zip"
 	"drjosh.dev/jrouter/internal/chutil"
 	"drjosh.dev/jrouter/internal/mutil"
 	"drjosh.dev/jrouter/internal/set"
@@ -47,15 +48,18 @@ func NewZIAccumulator(target int) *ZIAccumulator {
 	}
 }
 
-func (a *ZIAccumulator) Add(n ddp.Network, z string) {
+// Add accumulates all the tuples in the slice.
+func (a *ZIAccumulator) Add[S ~[]zip.ZoneTuple](tuples S) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.have++
-	if a.zonesByNet[n] == nil {
-		a.zonesByNet[n] = set.MakeSet(z)
-		return
+	a.have += len(tuples)
+	for _, zt := range tuples {
+		if a.zonesByNet[zt.Network] == nil {
+			a.zonesByNet[zt.Network] = set.MakeSet(zt.Name)
+			continue
+		}
+		a.zonesByNet[zt.Network].Insert(zt.Name)
 	}
-	a.zonesByNet[n].Insert(z)
 }
 
 func (a *ZIAccumulator) All(yield func(ddp.Network, set.Set[string]) bool) {

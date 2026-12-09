@@ -85,6 +85,10 @@ type ZoneTuple struct {
 	Name    string // Pascal
 }
 
+func (zt ZoneTuple) String() string {
+	return fmt.Sprintf("(network=%d zone=%q)", zt.Network, zt.Name)
+}
+
 func (p *ReplyPacket) Marshal() ([]byte, error) {
 	nets := make(map[ddp.Network]struct{})
 	for _, zt := range p.Tuples {

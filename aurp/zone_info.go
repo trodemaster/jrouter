@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"drjosh.dev/jrouter/atalk/ddp"
+	"drjosh.dev/jrouter/atalk/zip"
 	"drjosh.dev/jrouter/internal/accio"
 )
 
@@ -377,14 +378,7 @@ func parseGZNRspPacket(p []byte) (*GZNRspPacket, error) {
 
 type ZoneTuples []ZoneTuple
 
-type ZoneTuple struct {
-	Network ddp.Network
-	Name    string
-}
-
-func (zt ZoneTuple) String() string {
-	return fmt.Sprintf("(network=%d zone=%q)", zt.Network, zt.Name)
-}
+type ZoneTuple = zip.ZoneTuple
 
 func (zs ZoneTuples) WriteTo(w io.Writer) (int64, error) {
 	if len(zs) > 65535 {
