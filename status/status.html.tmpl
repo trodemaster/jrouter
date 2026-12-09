@@ -71,8 +71,13 @@
     }
     div.warning {
         background: light-dark(#ffd, #331);
+        box-shadow: 5px 5px 10px;
+        border-radius: 1em;
+        margin: 1em;
+        padding: 1em;
     }
     table {
+        width: 100%;
         border-collapse: collapse;
         border-style: solid none;
         border-width: 2px;
@@ -128,6 +133,9 @@
             {{if .March}}<img src="/MARCHintoshLogo.svg">{{end}}
         </div>
     </div>
+    {{range .Warnings}}
+    <div class="warning">{{.}}</div>
+    {{end}}
     {{template "render_items" .Items}}
 </body>
 </html>

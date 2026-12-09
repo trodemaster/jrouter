@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +61,10 @@ var (
 		items: make(map[string]item),
 	}
 
+	warnMu      sync.Mutex
+	warnings    = make(map[int]string)
+	nextWarning int
+
 	statusTmpl = template.Must(template.New("status").Funcs(FuncMap()).Parse(statusTmplSrc))
 	errorTmpl  = template.Must(template.New("item-error").Funcs(FuncMap()).Parse(errorTmplSrc))
 )
@@ -74,6 +79,7 @@ func FuncMap() template.FuncMap {
 
 type statusData struct {
 	Items        map[string]item
+	Warnings     []string
 	Version      string
 	Build        string
 	Hostname     string
@@ -208,8 +214,13 @@ func Handle(w http.ResponseWriter, r *http.Request) {
 		build = cmp.Or(info.Main.Sum, "unknown")
 	}
 
+	warnMu.Lock()
+	warns := slices.Collect(maps.Values(warnings))
+	warnMu.Unlock()
+
 	data := &statusData{
 		Items:        rootItem.items,
+		Warnings:     warns,
 		Version:      meta.Version,
 		Build:        build,
 		Hostname:     hostname,
@@ -283,6 +294,21 @@ func AddSimpleItem(parent context.Context, title string) (ctx context.Context, s
 	pitem.addSubItem(title, item)
 
 	return context.WithValue(parent, itemCtxKey{}, item), item.setStatus, func() { pitem.delSubItem(title) }
+}
+
+// AddWarning adds a yellow warning banner to the top of the page, and returns
+// a func that removes the warning.
+func AddWarning(msg string) (remove func()) {
+	warnMu.Lock()
+	defer warnMu.Unlock()
+	h := nextWarning
+	nextWarning++
+	warnings[h] = msg
+	return func() {
+		warnMu.Lock()
+		defer warnMu.Unlock()
+		delete(warnings, h)
+	}
 }
 
 // DelItem removes a status item, specified by the title, from a parent context.

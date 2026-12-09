@@ -263,12 +263,12 @@ func (rt *RouteTable) loadOrCreateNetwork(netStart, netEnd ddp.Network, extended
 	for _, nw := range rt.networks {
 		if nw.NetStart == netStart && netEnd == nw.NetEnd {
 			if nw.Extended != extended {
-				return nw, fmt.Errorf("existing network with same range [%d, %d] but exteneded = %t != %t", nw.NetStart, nw.NetEnd, nw.Extended, extended)
+				return nw, fmt.Errorf("new network %s is %s but the existing network is %s", fmtRange(nw.NetStart, nw.NetEnd), fmtExtended(extended), fmtExtended(nw.Extended))
 			}
 			return nw, nil
 		}
 		if (nw.NetStart <= netStart && netStart <= nw.NetEnd) || (nw.NetStart <= netEnd && netEnd <= nw.NetEnd) {
-			return nw, fmt.Errorf("existing network with overlapping number range [%d, %d] != [%d, %d]", nw.NetStart, nw.NetEnd, netStart, netEnd)
+			return nw, fmt.Errorf("new %s network %s overlaps the existing %s network %s", fmtExtended(extended), fmtRange(netStart, netEnd), fmtExtended(nw.Extended), fmtRange(nw.NetStart, nw.NetEnd))
 		}
 	}
 
@@ -287,13 +287,7 @@ func (rt *RouteTable) loadOrCreateNetwork(netStart, netEnd ddp.Network, extended
 func (rt *RouteTable) updateBest(nw *network) *Route {
 	if len(nw.routes) == 0 {
 		// Remove the network, to allow for range conflicts to be resolved.
-		rt.networks = slices.DeleteFunc(rt.networks, func(x *network) bool {
-			return x == nw
-		})
-
-		for n := nw.NetStart; n <= nw.NetEnd; n++ {
-			rt.bestRoute[n].Store(nil)
-		}
+		rt.deleteNetwork(nw)
 		return nil
 	}
 
@@ -313,6 +307,24 @@ func (rt *RouteTable) updateBest(nw *network) *Route {
 		rt.bestRoute[n].Store(r)
 	}
 	return r
+}
+
+// deleteNetwork deletes the network record, sets the best route across its
+// range to nil, and clears any conflict warnings for the network. NB it does
+// not remove related data (e.g. routes).
+func (rt *RouteTable) deleteNetwork(nw *network) {
+	rt.networks = slices.DeleteFunc(rt.networks, func(x *network) bool {
+		return x == nw
+	})
+
+	for n := nw.NetStart; n <= nw.NetEnd; n++ {
+		rt.bestRoute[n].Store(nil)
+	}
+
+	// Clear any conflict warnings related to the network
+	for _, rem := range nw.conflictWarnings {
+		rem()
+	}
 }
 
 // Lookup returns the best valid route for the network number. If there is no
@@ -363,6 +375,8 @@ func (rt *RouteTable) deleteTarget(ctx context.Context, target RouteTarget) {
 		nw.routes = slices.DeleteFunc(nw.routes, func(r *Route) bool {
 			return r.Target == target
 		})
+		// If the network has no routes remaining, it is deleted from
+		// rt.networks in updateBest.
 		rt.informObservers(ctx, oldBest, rt.updateBest(nw))
 	}
 }
@@ -409,6 +423,8 @@ func (rt *RouteTable) deleteRoute(ctx context.Context, target RouteTarget, netSt
 	route.network.routes = slices.DeleteFunc(route.network.routes, func(r *Route) bool {
 		return r.Target == target
 	})
+	// If the network has no routes remaining, it is deleted from rt.networks
+	// in updateBest.
 
 	// Update the best route for the network
 	rt.informObservers(ctx, oldBest, rt.updateBest(route.network))
@@ -488,6 +504,11 @@ func (rt *RouteTable) upsertRoute(ctx context.Context, cmd rtCmdUpsertRoute) ups
 
 	nw, err := rt.loadOrCreateNetwork(cmd.netStart, cmd.netEnd, cmd.extended)
 	if err != nil {
+		// Add a warning to the status page that there is a conflict
+
+		rem := status.AddWarning(fmt.Sprintf("%v: A network range conflict was detected when trying to add a route for %v: %v. The new route was ignored.", time.Now(), cmd.target, err))
+		nw.conflictWarnings = append(nw.conflictWarnings, rem)
+
 		return upsertRouteCmdResult{nil, fmt.Errorf("when adding route: %w", err)}
 	}
 
@@ -603,6 +624,21 @@ type network struct {
 	NetStart, NetEnd ddp.Network // The network number range (inclusive)
 	Extended         bool        // Whether the network is "extended"
 	routes           []*Route
+	conflictWarnings []func() // to disappear the warnings
+}
+
+func fmtExtended(e bool) string {
+	if e {
+		return "extended"
+	}
+	return "non-extended"
+}
+
+func fmtRange(netStart, netEnd ddp.Network) string {
+	if netStart == netEnd {
+		return fmt.Sprint(netStart)
+	}
+	return fmt.Sprintf("%d-%d", netStart, netEnd)
 }
 
 // routeTableCommand is satisfied by all internal commands.
