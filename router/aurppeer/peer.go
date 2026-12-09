@@ -26,11 +26,13 @@ import (
 	"log/slog"
 	"net"
 	"reflect"
+	"slices"
 	"time"
 
 	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/aurp"
 	"drjosh.dev/jrouter/internal/chutil"
+	"drjosh.dev/jrouter/router/debugutil"
 	"drjosh.dev/jrouter/router/rtab"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -111,17 +113,25 @@ func (p *AURPPeer) RemoteAddr() net.IP {
 	return p.state.RemoteAddr
 }
 
-// dumpState returns a clone of the internal state, mainly for status page
+// DumpState returns a clone of the internal state, mainly for status page
 // purposes.
-func (p *AURPPeer) DumpState(ctx context.Context) *AURPPeerState {
+func (p *AURPPeer) DumpState(ctx context.Context, withChatLog bool) *AURPPeerState {
+	dog := debugutil.Watchdog(ctx, p.logger, "AURPPeer DumpState taking a long time!", "with-chat-log", withChatLog)
+	defer dog()
+
 	ret := make(chan *AURPPeerState, 1)
-	p.commandCh <- apCmdDumpState{ret: ret}
+	p.commandCh <- apCmdDumpState{withChatLog: withChatLog, ret: ret}
 	return chutil.Recv(ctx, ret)
 }
 
-func (p *AURPPeer) dumpState() *AURPPeerState {
+func (p *AURPPeer) dumpState(withChatLog bool) *AURPPeerState {
 	s := p.state
 	s.ReceiveChLen = len(p.receiveCh)
+	if withChatLog {
+		s.ChatLog = slices.Clone(p.state.ChatLog)
+	} else {
+		s.ChatLog = nil
+	}
 	return &s
 }
 
@@ -258,8 +268,11 @@ func (p *AURPPeer) String() string {
 // one will run.
 func (p *AURPPeer) Handle(ctx context.Context) {
 	p.state.Running = true
-	// Stop listening to events if the goroutine exits
-	defer p.RouteTable.RemoveObserver(ctx, p)
+	defer func() {
+		defer p.logger.Debug("AURPPeer Handle goroutine exited!")
+		// Stop listening to events if the goroutine exits
+		p.RouteTable.RemoveObserver(ctx, p)
+	}()
 
 	rticker := time.Tick(1 * time.Second)
 	sticker := time.Tick(1 * time.Second)
@@ -268,7 +281,8 @@ func (p *AURPPeer) Handle(ctx context.Context) {
 	if p.state.Enabled {
 		// Connect to the peer immediately
 		if err := p.connect(); err != nil {
-			return // packet send error
+			p.logger.Error("AURPPeer couldn't connect", "error", err)
+			// return // packet send error
 		}
 	}
 
@@ -277,6 +291,7 @@ func (p *AURPPeer) Handle(ctx context.Context) {
 		case <-ctx.Done():
 			if !p.state.Enabled || p.state.SenderState == SenderUnconnected {
 				// Return immediately
+				p.logger.Info("AURPPeer context done, already disabled or unconnected")
 				return
 			}
 			// Send a best-effort Router Down before returning
@@ -288,57 +303,64 @@ func (p *AURPPeer) Handle(ctx context.Context) {
 
 		case <-rticker:
 			if err := p.rtickerTasks(ctx); err != nil {
-				return // it was packet send failure
+				p.logger.Error("AURPPeer rtickerTasks error", "error", err)
 			}
 
 		case <-sticker:
 			if err := p.stickerTasks(ctx); err != nil {
-				return // it was packet send failure
+				p.logger.Error("AURPPeer stickerTasks error", "error", err)
 			}
 
 		case pkt := <-p.receiveCh:
-			if !p.state.Enabled {
-				continue
-			}
 			if err := p.handlePacket(ctx, pkt); err != nil {
-				return // it was packet send failure
+				p.logger.Error("AURPPeer handlePacket error", "error", err)
 			}
 
 		case cmd := <-p.commandCh:
-			// p.logger.Info("AURPPeer command received", "command", reflect.TypeOf(cmd).String())
-			switch cmd := cmd.(type) {
-			case apCmdSetEnable:
-				if err := p.setEnable(ctx, cmd.enable); err != nil {
-					close(cmd.done)
-					return // it was packet send failure
-				}
-				close(cmd.done)
-
-			case apCmdDumpState:
-				chutil.Send(ctx, cmd.ret, p.dumpState())
-
-			case apCmdAddPendingEvent:
-				p.addPendingEvent(cmd.ec, cmd.route)
-
-			case apCmdReconnect:
-				if err := p.reconnect(); err != nil {
-					close(cmd.done)
-					return // it was a packet send failure
-				}
-				close(cmd.done)
-
-			default:
-				panic(fmt.Sprintf("unimplemented internal command %T", cmd))
+			if err := p.handleCommand(ctx, cmd); err != nil {
+				p.logger.Error("AURPPeer handleCommand error", "error", err)
 			}
-			// p.logger.Info("AURPPeer command completed", "command", reflect.TypeOf(cmd).String())
-
 		}
 	}
+}
+
+func (p *AURPPeer) handleCommand(ctx context.Context, cmd aurpPeerCommand) error {
+	p.logger.Debug("AURPPeer command received", "command", reflect.TypeOf(cmd).String())
+	dog := debugutil.Watchdog(ctx, p.logger, "AURPPeer command taking a long time!", "command", reflect.TypeOf(cmd).String())
+	defer dog()
+
+	switch cmd := cmd.(type) {
+	case apCmdSetEnable:
+		defer close(cmd.done)
+		if err := p.setEnable(ctx, cmd.enable); err != nil {
+			return err
+		}
+
+	case apCmdDumpState:
+		chutil.Send(ctx, cmd.ret, p.dumpState(cmd.withChatLog))
+
+	case apCmdAddPendingEvent:
+		p.addPendingEvent(cmd.ec, cmd.route)
+
+	case apCmdReconnect:
+		defer close(cmd.done)
+		if err := p.reconnect(); err != nil {
+			return err
+		}
+
+	default:
+		panic(fmt.Sprintf("unimplemented internal command %T", cmd))
+	}
+	p.logger.Debug("AURPPeer command completed", "command", reflect.TypeOf(cmd).String())
+	return nil
 }
 
 // Enable puts the handler in a mode that accepts packets, and opens a new
 // connection.
 func (p *AURPPeer) Enable(ctx context.Context) {
+	dog := debugutil.Watchdog(ctx, p.logger, "AURPPeer Enable taking a long time!")
+	defer dog()
+
 	done := make(chan struct{})
 	p.commandCh <- apCmdSetEnable{enable: true, done: done}
 	chutil.Wait(ctx, done)
@@ -347,6 +369,9 @@ func (p *AURPPeer) Enable(ctx context.Context) {
 // Disable disconnects from the peer and puts the handler in a mode that drops
 // all packets.
 func (p *AURPPeer) Disable(ctx context.Context) {
+	dog := debugutil.Watchdog(ctx, p.logger, "AURPPeer Disable taking a long time!")
+	defer dog()
+
 	done := make(chan struct{})
 	p.commandCh <- apCmdSetEnable{enable: false, done: done}
 	chutil.Wait(ctx, done)
@@ -370,16 +395,18 @@ func (p *AURPPeer) enable(context.Context) error {
 
 func (p *AURPPeer) disable(ctx context.Context) error {
 	// We were enabled before, but could have disconnected already.
-	if p.state.ReceiverState == ReceiverUnconnected {
-		return nil
+	if p.state.SenderState != SenderUnconnected {
+		// Send Router Down
+		p.lastRISent = p.Transport.NewRDPacket(aurp.ErrCodeNormalClose)
+		if _, err := p.send(p.lastRISent); err != nil {
+			p.logger.Error("Couldn't send RD packet", "error", err)
+			return err
+		}
+		p.disconnectSender(ctx)
 	}
-	// Send Router Down
-	p.lastRISent = p.Transport.NewRDPacket(aurp.ErrCodeNormalClose)
-	if _, err := p.send(p.lastRISent); err != nil {
-		p.logger.Error("Couldn't send RD packet", "error", err)
-		return err
+	if p.state.ReceiverState != ReceiverUnconnected {
+		p.disconnectReceiver()
 	}
-	p.disconnectSender(ctx)
 	return nil
 }
 
@@ -387,6 +414,9 @@ func (p *AURPPeer) disable(ctx context.Context) error {
 // which happens if peer is enabled, the receiver is currently unconnected, and
 // it has been at least 10 minutes (reconnectTimer) since the last reconnect.
 func (p *AURPPeer) Reconnect(ctx context.Context) {
+	dog := debugutil.Watchdog(ctx, p.logger, "AURPPeer Reconnect taking a long time!")
+	defer dog()
+
 	done := make(chan struct{})
 	p.commandCh <- apCmdReconnect{done: done}
 	chutil.Wait(ctx, done)
@@ -427,6 +457,9 @@ func (p *AURPPeer) handlePacket(ctx context.Context, pkt aurp.RoutingPacket) err
 	if !p.state.Enabled {
 		return nil
 	}
+
+	dog := debugutil.Watchdog(ctx, p.logger, "AURPPeer handlePacket taking a long time!", "packet-type", reflect.TypeOf(pkt))
+	defer dog()
 
 	p.state.LastHeardFrom = time.Now()
 
@@ -557,7 +590,8 @@ type apCmdSetEnable struct {
 
 type apCmdDumpState struct {
 	aurpPeerCommand
-	ret chan<- *AURPPeerState
+	withChatLog bool
+	ret         chan<- *AURPPeerState
 }
 
 type apCmdAddPendingEvent struct {

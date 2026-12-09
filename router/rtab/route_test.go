@@ -19,6 +19,7 @@ package rtab
 import (
 	"cmp"
 	"context"
+	"log/slog"
 	"slices"
 	"testing"
 	"time"
@@ -91,7 +92,7 @@ func (t fakeTarget) Class() TargetClass                            { return t.cl
 
 func TestRouteTable_AddObserver_RemoveObserver(t *testing.T) {
 	ctx := t.Context()
-	rt := NewRouteTable(ctx)
+	rt := NewRouteTable(ctx, slog.Default())
 	go rt.Run(ctx)
 	obs := &fakeObserver{}
 	rt.AddObserver(ctx, obs)
@@ -112,7 +113,7 @@ func TestRouteTable_AddObserver_RemoveObserver(t *testing.T) {
 
 func TestRouteTable_Upsert_Insertion(t *testing.T) {
 	ctx := t.Context()
-	rt := NewRouteTable(ctx)
+	rt := NewRouteTable(ctx, slog.Default())
 	go rt.Run(ctx)
 	obs := &fakeObserver{}
 	rt.AddObserver(ctx, obs)
@@ -177,7 +178,7 @@ func TestRouteTable_Upsert_Insertion(t *testing.T) {
 
 func TestRouteTable_Upsert_Updating(t *testing.T) {
 	ctx := t.Context()
-	rt := NewRouteTable(ctx)
+	rt := NewRouteTable(ctx, slog.Default())
 	go rt.Run(ctx)
 	obs := &fakeObserver{}
 	rt.AddObserver(ctx, obs)
@@ -223,7 +224,7 @@ func TestRouteTable_Upsert_Updating(t *testing.T) {
 
 func TestRouteTable_DeleteRoute(t *testing.T) {
 	ctx := t.Context()
-	rt := NewRouteTable(ctx)
+	rt := NewRouteTable(ctx, slog.Default())
 	go rt.Run(ctx)
 	obs := &fakeObserver{}
 	rt.AddObserver(ctx, obs)
@@ -266,7 +267,7 @@ func TestRouteTable_DeleteRoute(t *testing.T) {
 
 func TestRouteTable_DeleteTarget(t *testing.T) {
 	ctx := t.Context()
-	rt := NewRouteTable(ctx)
+	rt := NewRouteTable(ctx, slog.Default())
 	go rt.Run(ctx)
 	obs := &fakeObserver{}
 	rt.AddObserver(ctx, obs)

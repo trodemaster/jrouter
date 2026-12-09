@@ -18,7 +18,6 @@ package aurptab
 
 import (
 	"context"
-	"time"
 
 	"drjosh.dev/jrouter/internal/mutil"
 	"drjosh.dev/jrouter/router/aurppeer"
@@ -83,10 +82,8 @@ func (t *AURPPeerTable) Describe(ch chan<- *prometheus.Desc) {
 func (t *AURPPeerTable) Collect(ch chan<- prometheus.Metric) {
 	var states []*aurppeer.AURPPeerState
 	mutil.WithRLock(&t.mu, func() {
-		ctx, canc := context.WithTimeout(context.TODO(), 100*time.Millisecond)
-		defer canc()
 		for _, peer := range t.peersByIP {
-			states = append(states, peer.DumpState(ctx))
+			states = append(states, peer.DumpState(context.TODO(), false /* no chat log */))
 		}
 	})
 

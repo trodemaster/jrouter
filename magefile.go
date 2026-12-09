@@ -68,8 +68,8 @@ func Binary() error {
 		// Strip symbols/DWARF, enable PIE, static linking.
 		args = append(args, "-ldflags", "-s -w -extldflags=-static")
 	} else {
-		// Only static linking, but also enable the race detector
-		args = append(args, "-race", "-ldflags", "-extldflags=-static")
+		// Only static linking, but also enable the race detector and debug tag
+		args = append(args, "-race", "-ldflags", "-extldflags=-static", "-tags=debug")
 	}
 
 	args = append(args, ".")

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"sync"
 
@@ -27,6 +28,7 @@ import (
 	"drjosh.dev/jrouter/internal/chutil"
 	"drjosh.dev/jrouter/internal/mutil"
 	"drjosh.dev/jrouter/internal/set"
+	"drjosh.dev/jrouter/router/debugutil"
 )
 
 // ZIAccumulator combines the information from multiple extended ZIP Reply
@@ -71,6 +73,9 @@ func (a *ZIAccumulator) Done() bool {
 // SetZones sets the zones associated with a route. It assumes the list of
 // zone names is complete.
 func (rt *RouteTable) SetZones(ctx context.Context, target RouteTarget, netStart ddp.Network, zones set.Set[string]) error {
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable SetZones taking a long time!", "target", reflect.TypeOf(target), "net-start", netStart)
+	defer dog()
+
 	ret := make(chan error, 1)
 	rt.commands <- rtCmdSetZones{
 		target:   target,
@@ -130,6 +135,9 @@ func (rt *RouteTable) ZonesForNetworks(networks []ddp.Network) map[ddp.Network][
 // (Zones can span multiple different networks.) This is used for handling
 // NBP BrRq.
 func (rt *RouteTable) RoutesForZone(ctx context.Context, zone string) []*Route {
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable RoutesForZone taking a long time!", "zone", zone)
+	defer dog()
+
 	ret := make(chan []*Route, 1)
 	rt.commands <- rtCmdRoutesForZone{
 		zone: zone,
@@ -158,6 +166,9 @@ func (rt *RouteTable) routesForZone(zone string) []*Route {
 // for each network is advertising the zone. This is used by the ZIP
 // GetZoneList function.
 func (rt *RouteTable) AllZoneNames(ctx context.Context) []string {
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable AllZoneNames taking a long time!")
+	defer dog()
+
 	ret := make(chan []string, 1)
 	rt.commands <- rtCmdAllZoneNames{ret: ret}
 	return chutil.Recv(ctx, ret)

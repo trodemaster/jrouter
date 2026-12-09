@@ -28,6 +28,7 @@ import (
 
 	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/aurp"
+	"drjosh.dev/jrouter/router/debugutil"
 	"drjosh.dev/jrouter/router/rtab"
 )
 
@@ -61,6 +62,9 @@ func (ss SenderState) String() string {
 }
 
 func (p *AURPPeer) stickerTasks(ctx context.Context) error {
+	dog := debugutil.Watchdog(ctx, p.logger, "AURPPeer stickerTasks taking a long time!")
+	defer dog()
+
 	switch p.state.SenderState {
 	case SenderUnconnected:
 		// Do nothing

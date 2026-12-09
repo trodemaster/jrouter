@@ -20,7 +20,9 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -29,6 +31,7 @@ import (
 	"drjosh.dev/jrouter/internal/chutil"
 	"drjosh.dev/jrouter/internal/mutil"
 	"drjosh.dev/jrouter/internal/set"
+	"drjosh.dev/jrouter/router/debugutil"
 	"drjosh.dev/jrouter/status"
 )
 
@@ -65,6 +68,8 @@ const routingTableTemplate = `
 
 // RouteTable is an in-memory database of routes.
 type RouteTable struct {
+	logger *slog.Logger
+
 	// bestRoute is a cache of best route for each network number.
 	// It is used for packet forwarding, and lookups bypass the Run goroutine,
 	// so it uses atomics.
@@ -97,8 +102,9 @@ type RouteTable struct {
 }
 
 // NewRouteTable initialises a new empty route table.
-func NewRouteTable(ctx context.Context) *RouteTable {
+func NewRouteTable(ctx context.Context, logger *slog.Logger) *RouteTable {
 	rt := &RouteTable{
+		logger:     logger,
 		commands:   make(chan routeTableCommand, 64), // these should be cleared quickly!
 		byKey:      map[routeKey]*Route{},
 		byTarget:   map[RouteTarget]set.Set[*Route]{},
@@ -111,10 +117,7 @@ func NewRouteTable(ctx context.Context) *RouteTable {
 }
 
 func (rt *RouteTable) status(ctx context.Context) (any, error) {
-	// Dump should be snappy.
-	ctx, canc := context.WithTimeout(ctx, 10*time.Millisecond)
 	rs := rt.Dump(ctx)
-	canc()
 
 	slices.SortFunc(rs, func(ra, rb *Route) int {
 		return cmp.Compare(ra.NetStart(), rb.NetStart())
@@ -136,72 +139,87 @@ func (rt *RouteTable) Run(ctx context.Context) {
 
 		case <-tick:
 			// Maintenance tasks.
-			//
-			// Scan and delete expired routes.
 			setStatus("Scanning and deleting expired routes...")
-			for t, rs := range rt.byTarget {
-				switch t.Class() {
-				case TargetClassAppleTalkPeer:
-					for r := range rs {
-						if r.Expired() {
-							rt.deleteRoute(ctx, r.Target, r.network.NetStart)
-						}
-					}
-				}
-			}
+			rt.expireRoutes(ctx)
 
 		case cmd := <-rt.commands:
-			// slog.Info("RouteTable command received", "command", reflect.TypeOf(cmd).String())
 			setStatus(fmt.Sprintf("Handling command %T...", cmd))
-			switch cmd := cmd.(type) {
-			case rtCmdUpsertRoute:
-				chutil.Send(ctx, cmd.ret, rt.upsertRoute(ctx, cmd))
-
-			case rtCmdSetDistance:
-				chutil.Send(ctx, cmd.ret, rt.updateDistance(ctx, cmd.target, cmd.netStart, cmd.distance))
-
-			case rtCmdSetZones:
-				chutil.Send(ctx, cmd.ret, rt.setZones(ctx, cmd.target, cmd.netStart, cmd.zones))
-
-			case rtCmdDeleteRoute:
-				chutil.Send(ctx, cmd.ret, rt.deleteRoute(ctx, cmd.target, cmd.netStart))
-
-			case rtCmdDeleteTarget:
-				rt.deleteTarget(ctx, cmd.target)
-				close(cmd.done)
-
-			case rtCmdDump:
-				chutil.Send(ctx, cmd.ret, slices.Collect(maps.Values(rt.byKey)))
-
-			case rtCmdRoutesForZone:
-				chutil.Send(ctx, cmd.ret, rt.routesForZone(cmd.zone))
-
-			case rtCmdAllZoneNames:
-				chutil.Send(ctx, cmd.ret, rt.allZoneNames())
-
-			case rtCmdBestRoutes:
-				chutil.Send(ctx, cmd.ret, rt.bestRoutes())
-
-			case rtCmdAddObserver:
-				rt.observers.Insert(cmd.observer)
-				close(cmd.done)
-
-			case rtCmdRemoveObserver:
-				delete(rt.observers, cmd.observer)
-				close(cmd.done)
-
-			default:
-				panic(fmt.Sprintf("unimplemented internal command %T", cmd))
-			}
-
+			rt.handleCommand(ctx, cmd)
 			setStatus(fmt.Sprintf("Handled command %T!", cmd))
-			// slog.Info("RouteTable: command completed", "command", reflect.TypeOf(cmd).String())
 		}
 	}
 }
 
+func (rt *RouteTable) expireRoutes(ctx context.Context) {
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable expireRoutes taking a long time!")
+	defer dog()
+
+	for t, rs := range rt.byTarget {
+		switch t.Class() {
+		case TargetClassAppleTalkPeer:
+			for r := range rs {
+				if r.Expired() {
+					rt.deleteRoute(ctx, r.Target, r.network.NetStart)
+				}
+			}
+		}
+	}
+}
+
+func (rt *RouteTable) handleCommand(ctx context.Context, cmd routeTableCommand) {
+	rt.logger.Debug("RouteTable command received", "command", reflect.TypeOf(cmd).String())
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable command taking a long time!", "command", reflect.TypeOf(cmd).String())
+	defer dog()
+
+	switch cmd := cmd.(type) {
+	case rtCmdUpsertRoute:
+		chutil.Send(ctx, cmd.ret, rt.upsertRoute(ctx, cmd))
+
+	case rtCmdSetDistance:
+		chutil.Send(ctx, cmd.ret, rt.updateDistance(ctx, cmd.target, cmd.netStart, cmd.distance))
+
+	case rtCmdSetZones:
+		chutil.Send(ctx, cmd.ret, rt.setZones(ctx, cmd.target, cmd.netStart, cmd.zones))
+
+	case rtCmdDeleteRoute:
+		chutil.Send(ctx, cmd.ret, rt.deleteRoute(ctx, cmd.target, cmd.netStart))
+
+	case rtCmdDeleteTarget:
+		rt.deleteTarget(ctx, cmd.target)
+		close(cmd.done)
+
+	case rtCmdDump:
+		chutil.Send(ctx, cmd.ret, slices.Collect(maps.Values(rt.byKey)))
+
+	case rtCmdRoutesForZone:
+		chutil.Send(ctx, cmd.ret, rt.routesForZone(cmd.zone))
+
+	case rtCmdAllZoneNames:
+		chutil.Send(ctx, cmd.ret, rt.allZoneNames())
+
+	case rtCmdBestRoutes:
+		chutil.Send(ctx, cmd.ret, rt.bestRoutes())
+
+	case rtCmdAddObserver:
+		rt.observers.Insert(cmd.observer)
+		close(cmd.done)
+
+	case rtCmdRemoveObserver:
+		delete(rt.observers, cmd.observer)
+		close(cmd.done)
+
+	default:
+		panic(fmt.Sprintf("unimplemented internal command %T", cmd))
+	}
+
+	rt.logger.Debug("RouteTable: command completed", "command", reflect.TypeOf(cmd).String())
+}
+
 // AddObserver adds a route table observer.
 func (rt *RouteTable) AddObserver(ctx context.Context, obs RouteTableObserver) {
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable AddObserver taking a long time!", "observer", reflect.TypeOf(obs))
+	defer dog()
+
 	done := make(chan struct{})
 	rt.commands <- rtCmdAddObserver{
 		observer: obs,
@@ -212,6 +230,9 @@ func (rt *RouteTable) AddObserver(ctx context.Context, obs RouteTableObserver) {
 
 // RemoveObserver removes a route table observer.
 func (rt *RouteTable) RemoveObserver(ctx context.Context, obs RouteTableObserver) {
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable RemoveObserver taking a long time!", "observer", reflect.TypeOf(obs))
+	defer dog()
+
 	done := make(chan struct{})
 	rt.commands <- rtCmdRemoveObserver{
 		observer: obs,
@@ -222,6 +243,9 @@ func (rt *RouteTable) RemoveObserver(ctx context.Context, obs RouteTableObserver
 
 // Dump returns all routes in the table.
 func (rt *RouteTable) Dump(ctx context.Context) []*Route {
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable Dump taking a long time!")
+	defer dog()
+
 	ret := make(chan []*Route, 1)
 	rt.commands <- rtCmdDump{
 		ret: ret,
@@ -299,6 +323,9 @@ func (rt *RouteTable) Lookup(n ddp.Network) *Route {
 
 // DeleteTarget deletes the route target and all its routes.
 func (rt *RouteTable) DeleteTarget(ctx context.Context, target RouteTarget) {
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable DeleteTarget taking a long time!", "target", reflect.TypeOf(target))
+	defer dog()
+
 	done := make(chan struct{})
 	rt.commands <- rtCmdDeleteTarget{
 		target: target,
@@ -342,6 +369,9 @@ func (rt *RouteTable) deleteTarget(ctx context.Context, target RouteTarget) {
 
 // DeleteRoute deletes the route specified by the (target, netStart) tuple.
 func (rt *RouteTable) DeleteRoute(ctx context.Context, target RouteTarget, netStart ddp.Network) error {
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable DeleteRoute taking a long time!", "target", reflect.TypeOf(target), "net-start", netStart)
+	defer dog()
+
 	ret := make(chan error, 1)
 	rt.commands <- rtCmdDeleteRoute{
 		target:   target,
@@ -387,6 +417,9 @@ func (rt *RouteTable) deleteRoute(ctx context.Context, target RouteTarget, netSt
 
 // UpdateDistance updates the distance for an existing route.
 func (rt *RouteTable) UpdateDistance(ctx context.Context, target RouteTarget, netStart ddp.Network, distance uint8) error {
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable UpdateDistance taking a long time!", "target", reflect.TypeOf(target), "net-start", netStart, "distance", distance)
+	defer dog()
+
 	if distance > ddp.MaxRouteDistance {
 		return fmt.Errorf("route distance too high (%d > %d)", distance, ddp.MaxRouteDistance)
 	}
@@ -420,6 +453,9 @@ func (rt *RouteTable) updateDistance(ctx context.Context, target RouteTarget, ne
 
 // UpsertRoute validates and inserts a new route or updates an existing route.
 func (rt *RouteTable) UpsertRoute(ctx context.Context, target RouteTarget, extended bool, netStart, netEnd ddp.Network, distance uint8) (*Route, error) {
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable UpsertRoute taking a long time!", "target", reflect.TypeOf(target), "net-start", netStart, "distance", distance)
+	defer dog()
+
 	if netStart > netEnd {
 		return nil, fmt.Errorf("invalid network range [%d, %d]", netStart, netEnd)
 	}
@@ -521,6 +557,9 @@ func (rt *RouteTable) informObservers(ctx context.Context, oldBest, newBest *Rou
 
 // BestRoutes returns the best route per network, where they exist.
 func (rt *RouteTable) BestRoutes(ctx context.Context) []*Route {
+	dog := debugutil.Watchdog(ctx, rt.logger, "RouteTable BestRoutes taking a long time!")
+	defer dog()
+
 	ret := make(chan []*Route, 1)
 	rt.commands <- rtCmdBestRoutes{ret: ret}
 	return chutil.Recv(ctx, ret)

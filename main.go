@@ -127,7 +127,7 @@ func main() {
 
 	// -------------------------------- Router --------------------------------
 	//
-	routes := rtab.NewRouteTable(ctx)
+	routes := rtab.NewRouteTable(ctx, logger)
 	rooter := &router.Router{
 		Logger:     logger,
 		Config:     cfg,

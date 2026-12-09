@@ -27,6 +27,7 @@ import (
 
 	"drjosh.dev/jrouter/atalk/ddp"
 	"drjosh.dev/jrouter/aurp"
+	"drjosh.dev/jrouter/router/debugutil"
 	"drjosh.dev/jrouter/router/rtab"
 )
 
@@ -60,6 +61,9 @@ func (rs ReceiverState) String() string {
 }
 
 func (p *AURPPeer) rtickerTasks(ctx context.Context) error {
+	dog := debugutil.Watchdog(ctx, p.logger, "AURPPeer rtickerTasks taking a long time!")
+	defer dog()
+
 	switch p.state.ReceiverState {
 	case ReceiverWaitForOpenRsp:
 		if time.Since(p.state.LastSend) <= sendRetryTimer {

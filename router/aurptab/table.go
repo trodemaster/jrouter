@@ -200,7 +200,10 @@ func (t *AURPPeerTable) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("peer %q not found", ipStr), http.StatusNotFound)
 		return
 	}
-	state := peer.DumpState(context.TODO())
+	state := peer.DumpState(r.Context(), true /* with chat log */)
+	if state == nil {
+		http.Error(w, "peer goroutine unresponsive", http.StatusInternalServerError)
+	}
 
 	if err := chatLogTmpl.Execute(w, state); err != nil {
 		t.logger.Error("Executing chatlog template", "error", err)
@@ -210,22 +213,8 @@ func (t *AURPPeerTable) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (t *AURPPeerTable) status(ctx context.Context) (any, error) {
 	var states []*aurppeer.AURPPeerState
 	mutil.WithRLock(&t.mu, func() {
-		for raddr, peer := range t.peersByIP {
-			// DumpState should be snappy. If it's not, something weird is
-			// happening with the peer goroutine.
-			ctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
-			state := peer.DumpState(ctx)
-			cancel()
-
-			if state == nil {
-				// Say it isn't running.
-				// (It may actually be running, but perhaps deadlocked.)
-				state = &aurppeer.AURPPeerState{
-					Running:    false,
-					RemoteAddr: net.IP(raddr[:]),
-				}
-			}
-			states = append(states, state)
+		for _, peer := range t.peersByIP {
+			states = append(states, peer.DumpState(ctx, false /* no chat log */))
 		}
 	})
 	slices.SortFunc(states, func(pa, pb *aurppeer.AURPPeerState) int {
@@ -271,12 +260,8 @@ func (t *AURPPeerTable) PeriodicallyAttemptConnections(ctx context.Context, logg
 		t.mu.RUnlock()
 
 		for confAddr, peer := range peers {
-			// DumpState should be snappy. If it's not, don't bother.
-			ctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
-			state := peer.DumpState(ctx)
-			cancel()
-
-			if state == nil || state.ReceiverState != aurppeer.ReceiverUnconnected {
+			state := peer.DumpState(ctx, false /* no chat log */)
+			if state.ReceiverState != aurppeer.ReceiverUnconnected {
 				// It's connected, skip it.
 				continue
 			}
