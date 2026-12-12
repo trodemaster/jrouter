@@ -71,6 +71,22 @@ Status: {{.Status}}<br/>
 
 var errPortNotReady = errors.New("port not ready")
 
+// RouterMode defines how an EtherTalk port learns its network configuration.
+type RouterMode string
+
+const (
+	// RouterModeSeed means this port is authoritative for network/zone config.
+	RouterModeSeed RouterMode = "seed"
+
+	// RouterModeSoftSeed means this port asks a seed router for the config,
+	// but acts as the seed itself if none answers.
+	RouterModeSoftSeed RouterMode = "soft-seed"
+
+	// RouterModeNonSeed means this port must learn the config from a seed
+	// router, and fails if none answers.
+	RouterModeNonSeed RouterMode = "non-seed"
+)
+
 // EtherTalkPort is all the data and helpers needed for EtherTalk on one port.
 type EtherTalkPort struct {
 	// General references to broader things
@@ -89,6 +105,13 @@ type EtherTalkPort struct {
 	defaultZoneName string
 	availableZones  *set.SSet[string]
 	ziAccumulators  map[ddp.Addr]*rtab.ZIAccumulator // peer router -> zone info
+
+	// Router mode. In soft-seed and non-seed modes, netStart, netEnd,
+	// defaultZoneName and availableZones are replaced by InitializeSoftSeed
+	// with what the segment's seed router reports, before the port runs.
+	routerMode     RouterMode
+	configuredZone string // zone_name from the config, asked for in GetNetInfo
+	networkLearned bool   // network info came from another seed router
 
 	// Closed when the port is ready to send general traffic
 	readyCh chan struct{}
@@ -109,7 +132,11 @@ func (router *Router) NewEtherTalkPort(
 	defaultZoneName string,
 	availableZones set.Set[string],
 	pcapHandle *pcap.Handle,
+	routerMode RouterMode,
 ) *EtherTalkPort {
+	if routerMode == "" {
+		routerMode = RouterModeSeed
+	}
 
 	port := &EtherTalkPort{
 		// Add router to port
@@ -125,6 +152,8 @@ func (router *Router) NewEtherTalkPort(
 		availableZones:  set.MakeSSet[string](),
 		pcapHandle:      pcapHandle,
 		ziAccumulators:  map[ddp.Addr]*rtab.ZIAccumulator{},
+		routerMode:      routerMode,
+		configuredZone:  defaultZoneName,
 
 		readyCh: make(chan struct{}),
 
@@ -139,18 +168,40 @@ func (router *Router) NewEtherTalkPort(
 	// Add AARP to port
 	port.aarpMachine = NewAARPMachine(port.logger, port, ethernetAddr)
 
-	// TODO: Move after when the port is ready
-	// Add port to routing table
-	_, err := router.RouteTable.UpsertRoute(ctx, port, true /* extended */, netStart, netEnd, 0)
-	if err != nil {
-		port.logger.Error("Couldn't create route for EtherTalk port", "error", err)
-		os.Exit(1)
-	}
-	if err := router.RouteTable.SetZones(ctx, port, netStart, availableZones); err != nil {
-		port.logger.Error("Couldn't set zones for EtherTalk port", "error", err)
-		os.Exit(1)
+	// Seed ports know their network now. Soft-seed and non-seed ports add
+	// their route in InitializeSoftSeed, once the network is known.
+	if routerMode == RouterModeSeed {
+		if err := port.addToRouteTable(ctx); err != nil {
+			port.logger.Error("Couldn't add EtherTalk port to the route table", "error", err)
+			os.Exit(1)
+		}
 	}
 	return port
+}
+
+// addToRouteTable adds the port's network and zones to the route table.
+func (port *EtherTalkPort) addToRouteTable(ctx context.Context) error {
+	if _, err := port.router.RouteTable.UpsertRoute(ctx, port, true /* extended */, port.netStart, port.netEnd, 0); err != nil {
+		return fmt.Errorf("creating route for EtherTalk port: %w", err)
+	}
+	if err := port.router.RouteTable.SetZones(ctx, port, port.netStart, port.availableZones.ToSet()); err != nil {
+		return fmt.Errorf("setting zones for EtherTalk port: %w", err)
+	}
+	return nil
+}
+
+// RouterMode returns the port's configured router mode.
+func (port *EtherTalkPort) RouterMode() RouterMode { return port.routerMode }
+
+// Device returns the port's network device name.
+func (port *EtherTalkPort) Device() string { return port.device }
+
+// IsSeedRouter reports whether this port answers ZIP GetNetInfo requests:
+// always in seed mode, and in soft-seed mode only if no other seed router
+// answered at startup.
+func (port *EtherTalkPort) IsSeedRouter() bool {
+	return port.routerMode == RouterModeSeed ||
+		(port.routerMode == RouterModeSoftSeed && !port.networkLearned)
 }
 
 // SendPackets runs a loop that waits for AARP resolutions to complete, and once
@@ -513,6 +564,7 @@ func (port *EtherTalkPort) String() string {
 }
 
 const portStatusTmpl = `Device: {{.Device}}<br/>
+Router mode: {{.RouterMode}}{{if .Learned}} (network learned from seed router){{else if .Seed}} (acting as seed){{end}}<br/>
 Ethernet address: {{.EthernetAddr}}<br/>
 AppleTalk network: {{.NetStart}}{{if ne .NetStart .NetEnd}}-{{.NetEnd}}{{end}} (extended)<br/>
 Available zones (default zone in bold): <ul>{{range .AvailZones}}<li{{if eq . $.DefaultZone}} style="font-weight:bold"{{end}}>{{.}}</li>{{end}}</ul><br/>`
@@ -523,6 +575,9 @@ func (port *EtherTalkPort) StatusCtx(ctx context.Context) context.Context {
 	ctx, _ = status.AddItem(ctx, "EtherTalk on "+port.device, portStatusTmpl, func(context.Context) (any, error) {
 		return map[string]any{
 			"Device":       port.device,
+			"RouterMode":   port.routerMode,
+			"Learned":      port.networkLearned,
+			"Seed":         port.IsSeedRouter(),
 			"EthernetAddr": port.ethernetAddr,
 			"NetStart":     port.netStart,
 			"NetEnd":       port.netEnd,

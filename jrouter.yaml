@@ -34,6 +34,15 @@ ethertalk:
     # packets.
     #ethernet_addr: '08:00:07:fe:dc:ba'
 
+    # Router mode - optional, default seed.
+    #   seed:      this config is authoritative for the network segment.
+    #   soft-seed: ask an existing seed router (e.g. netatalk's atalkd) for the
+    #              network range and zone at startup and use its answer; if
+    #              none answers, seed with net_start/net_end/zone_name below.
+    #   non-seed:  like soft-seed, but fail if no seed router answers
+    #              (net_start/net_end may then be omitted).
+    # router_mode: soft-seed
+
     # Name of the default AppleTalk zone - required.
     zone_name: The Twilight Zone
 

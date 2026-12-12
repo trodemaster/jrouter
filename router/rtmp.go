@@ -111,6 +111,15 @@ func (port *EtherTalkPort) HandleRTMP(ctx context.Context, ddpIn *ddp.ExtPacket)
 
 		var noZones []ddp.Network
 		for _, nt := range dataPkt.NetworkTuples {
+			// Tuples at or beyond the maximum distance mean "unreachable"
+			// (e.g. distance 31 = notify-neighbor, which atalkd sends to poison
+			// routes it learned from us). UpsertRoute rejects them, which would
+			// abandon the rest of the packet, so skip them instead.
+			if nt.Distance+1 > ddp.MaxRouteDistance {
+				port.logger.Debug("RTMP: Skipping unreachable tuple",
+					"net-start", nt.RangeStart, "net-end", nt.RangeEnd, "distance", nt.Distance)
+				continue
+			}
 			route, err := port.router.RouteTable.UpsertRoute(
 				ctx,
 				peer,

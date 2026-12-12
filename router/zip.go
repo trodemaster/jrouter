@@ -201,7 +201,14 @@ func (port *EtherTalkPort) handleZIPReply(ctx context.Context, ddpIn *ddp.ExtPac
 }
 
 func (port *EtherTalkPort) handleZIPGetNetInfo(ctx context.Context, ddpIn *ddp.ExtPacket, zipIn *zip.GetNetInfoPacket) error {
-	port.logger.Debug("ZIP: Got GetNetInfo", "zone", zipIn.ZoneName)
+	port.logger.Debug("ZIP: Got GetNetInfo", "zone", zipIn.ZoneName, "router-mode", port.routerMode)
+
+	// Only a seed router answers GetNetInfo. A soft-seed port that learned
+	// its network from another seed router, or a non-seed port, stays quiet.
+	if !port.IsSeedRouter() {
+		port.logger.Debug("ZIP: Ignoring GetNetInfo request (not a seed router)")
+		return nil
+	}
 
 	// The request is zoneValid if the zone name is available on this network.
 	zoneValid := port.availableZones.Contains(zipIn.ZoneName)

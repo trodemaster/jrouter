@@ -175,6 +175,15 @@ func main() {
 	// -------------------------- Run EtherTalk ports -------------------------
 	//
 	for _, etPort := range rooter.Ports {
+		// Soft-seed and non-seed ports learn their network from the segment's
+		// seed router before anything else runs on them (AARP needs the range).
+		if etPort.RouterMode() != router.RouterModeSeed {
+			if err := etPort.InitializeSoftSeed(ctx); err != nil {
+				logger.Error("Soft-seed initialisation failed", "device", etPort.Device(), "error", err)
+				os.Exit(1)
+			}
+		}
+
 		ctx := etPort.StatusCtx(ctx)
 
 		// Run AARP and RTMP on each port.
@@ -276,6 +285,7 @@ func createEtherTalkPorts(ctx context.Context, logger *slog.Logger, rooter *rout
 			etcfg.DefaultZoneName,
 			zones,
 			handle,
+			etcfg.RouterMode,
 		)
 	}
 	return cleanup

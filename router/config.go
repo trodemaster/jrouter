@@ -99,8 +99,18 @@ type EtherTalkConfig struct {
 	// Device is the Ethernet device name (e.g. eth0, enp2s0, en3). Required.
 	Device string `yaml:"device"`
 
+	// RouterMode controls how this port learns its network configuration.
+	// Optional: empty means "seed".
+	//   - "seed": this port's config is authoritative for the segment.
+	//   - "soft-seed": ask an existing seed router (ZIP GetNetInfo) first and
+	//     use its answer; if none answers, act as the seed using the
+	//     configured net_start/net_end/zone_name.
+	//   - "non-seed": ask an existing seed router; fail if none answers.
+	RouterMode RouterMode `yaml:"router_mode"`
+
 	// DefaultZoneName is the AppleTalk zone name for the network on this
-	// interface. Required.
+	// interface. Required (in soft-seed/non-seed modes it is the zone asked
+	// for in GetNetInfo, and the fallback zone in soft-seed mode).
 	DefaultZoneName string `yaml:"zone_name"`
 
 	// ExtraZones is a list of any additional zone names that are available
@@ -136,23 +146,34 @@ func LoadConfig(cfgPath string) (*Config, error) {
 
 	// Check zone names
 	for _, port := range c.EtherTalk {
-		// Invalid network numbers are:
-		//
-		// 	0x0000 (0) - used for unknown or the local network
-		// 	0xff00 - 0xfffe (65280 thru 65534) - the startup range
-		// 	0xffff (65535) - probably invalid? I couldn't find anything
-		// 		talking about it in Inside AppleTalk
-		if port.NetStart > port.NetEnd {
-			validationErrs = append(validationErrs, fmt.Errorf("the network number range used for port %q is backwards (start %d > end %d)", port.Device, port.NetStart, port.NetEnd))
+		switch port.RouterMode {
+		case "", RouterModeSeed, RouterModeSoftSeed, RouterModeNonSeed:
+			// valid
+		default:
+			validationErrs = append(validationErrs, fmt.Errorf("port %q has invalid router_mode %q; must be seed, soft-seed or non-seed", port.Device, port.RouterMode))
 		}
-		if port.NetStart == 0 || port.NetEnd == 0 {
-			validationErrs = append(validationErrs, fmt.Errorf("invalid network number 0 used for port %q", port.Device))
-		}
-		if port.NetStart == 0xffff || port.NetEnd == 0xffff {
-			validationErrs = append(validationErrs, fmt.Errorf("invalid network number 65535 used for port %q", port.Device))
-		}
-		if (port.NetStart >= 0xff00 && port.NetStart <= 0xfffe) || (port.NetEnd >= 0xff00 && port.NetEnd <= 0xfffe) {
-			validationErrs = append(validationErrs, fmt.Errorf("invalid network number range (%d - %d) used for port %q; it must not overlap the startup range (65280 - 65534)", port.NetStart, port.NetEnd, port.Device))
+
+		// Non-seed ports learn the network range from the seed router, so it
+		// may be left unset. Every other mode needs a valid range.
+		if port.RouterMode != RouterModeNonSeed || port.NetStart != 0 || port.NetEnd != 0 {
+			// Invalid network numbers are:
+			//
+			// 	0x0000 (0) - used for unknown or the local network
+			// 	0xff00 - 0xfffe (65280 thru 65534) - the startup range
+			// 	0xffff (65535) - probably invalid? I couldn't find anything
+			// 		talking about it in Inside AppleTalk
+			if port.NetStart > port.NetEnd {
+				validationErrs = append(validationErrs, fmt.Errorf("the network number range used for port %q is backwards (start %d > end %d)", port.Device, port.NetStart, port.NetEnd))
+			}
+			if port.NetStart == 0 || port.NetEnd == 0 {
+				validationErrs = append(validationErrs, fmt.Errorf("invalid network number 0 used for port %q", port.Device))
+			}
+			if port.NetStart == 0xffff || port.NetEnd == 0xffff {
+				validationErrs = append(validationErrs, fmt.Errorf("invalid network number 65535 used for port %q", port.Device))
+			}
+			if (port.NetStart >= 0xff00 && port.NetStart <= 0xfffe) || (port.NetEnd >= 0xff00 && port.NetEnd <= 0xfffe) {
+				validationErrs = append(validationErrs, fmt.Errorf("invalid network number range (%d - %d) used for port %q; it must not overlap the startup range (65280 - 65534)", port.NetStart, port.NetEnd, port.Device))
+			}
 		}
 
 		// 255 is the limit on available zones for a network.
